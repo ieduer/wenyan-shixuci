@@ -108,6 +108,11 @@ function showNotice(message) {
 }
 
 async function verifyView(expected) {
+  // Reject a reopened tab while UC still sees the session being logged out.
+  if (expected && expected !== "public" &&
+      globalThis.window?.localStorage?.getItem("wy:logout:v2") === expected.slice(0, 16)) {
+    throw new Error("Session changed");
+  }
   const response = await fetch("/api/identity", { credentials: "include", cache: "no-store" });
   if (!expected || !response.ok || (await response.json()).view !== expected) throw new Error("Session changed");
 }
@@ -149,7 +154,15 @@ async function checkVisibleView() {
   }
 }
 
-for (const target of [window, document]) target.addEventListener("bdfz:session-invalidated", invalidateView);
+// UC emits before logout. Hide other WY tabs even while the request is in flight.
+const logoutSignal = "wy:logout:v2";
+for (const target of [window, document]) target.addEventListener("bdfz:session-invalidated", () => {
+  try { localStorage.setItem(logoutSignal, activeView.slice(0, 16) || crypto.randomUUID()); } catch { /* Focus still revalidates. */ }
+  invalidateView();
+});
+window.addEventListener("storage", event => {
+  if (event.key === logoutSignal) invalidateView();
+});
 window.addEventListener("pagehide", () => {
   pageHidden = true;
   ++visibilitySeq;
