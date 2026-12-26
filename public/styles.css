@@ -1,11 +1,3 @@
-@font-face {
-  font-family: 'HuWenMingChao';
-  src: url('/HuWenMingChaoTi.woff2') format('woff2');
-  font-weight: normal;
-  font-style: normal;
-  font-display: swap;
-}
-
 :root {
   --bg-top: #fbfaf5;
   --bg-bottom: #f2efea;

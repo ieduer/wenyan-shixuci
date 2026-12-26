@@ -313,9 +313,13 @@ async function readLastAnswer() {
     const verified = await verifyForDisplay(view);
     if (invalid || verified !== visibilitySeq || pageHidden || document.hidden) return invalidateView();
     activeView = view;
-    const drafts = pending.filter(id => readDraft(ownerId, id)).map((id, index) =>
-      `<a href="/?draft=${encodeURIComponent(id)}">繼續本機草稿 ${index + 1}（已選 ${escapeHtml(readDraft(ownerId, id)?.label)}，尚未提交）</a>`
-    ).join("");
+    const drafts = pending.map((id, index) => {
+      const local = readDraft(ownerId, id);
+      const title = local
+        ? `繼續本機草稿 ${index + 1}（已選 ${escapeHtml(local.label)}，尚未提交）`
+        : `繼續未答題 ${index + 1}（本機尚未選填）`;
+      return `<p><a href="/?draft=${encodeURIComponent(id)}">${title}</a></p>`;
+    }).join("");
     document.querySelector(".shell").innerHTML = `<section class="question-card return-card">
       <nav><a href="/">返回練習</a>${before ? ' · <a href="/?return=1">最新紀錄</a>' : ""}</nav>
       <h1>作答紀錄與進度</h1>
@@ -348,7 +352,7 @@ async function boot() {
   await refreshBootstrap();
   if (invalid) return;
   const draftId = new URLSearchParams(location.search).get("draft");
-  if (draftId && !readDraft(state.bootstrap.player.ownerId, draftId)) return showNotice("本機沒有可恢復的草稿，請核對作答紀錄。");
+  // A pending question belongs to the verified owner. Only its choice is local.
   if (draftId) {
     const seq = state.challengeRequestSeq;
     const draft = await api("/api/challenge/draft?id=" + encodeURIComponent(draftId)).catch(() => null);
