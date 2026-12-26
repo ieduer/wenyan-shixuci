@@ -395,7 +395,7 @@ export default {
 
 function shouldLogActivity(url: URL, request: Request): boolean {
   if (request.method.toUpperCase() === "OPTIONS") return false;
-  if (url.pathname === "/" && url.searchParams.get("return") === "1") return false;
+  if ((url.pathname === "/" || url.pathname === "/index.html") && url.searchParams.get("return") === "1") return false;
   if (url.pathname.startsWith("/api/")) return true;
   return request.method.toUpperCase() === "GET" && (url.pathname === "/" || url.pathname.endsWith(".html"));
 }

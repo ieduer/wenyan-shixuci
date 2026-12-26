@@ -59,6 +59,7 @@ test("original submission receipt reads only that answered row in the same UC se
   const read = r => worker.fetch(r, env, { waitUntil() { events++; } });
   env.ASSETS = { fetch: () => new Response("fixture") };
   await read(new Request("https://invalid.test/?return=1"));
+  await read(new Request("https://invalid.test/index.html?return=1"));
   assert.equal(events, 0);
   const { view } = await (await read(req("identity"))).json();
   assert.ok(view);

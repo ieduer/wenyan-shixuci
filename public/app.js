@@ -79,10 +79,14 @@ const returnOnly = new URLSearchParams(location.search).get("return") === "1";
 let activeView = "";
 let invalid = false;
 let visibilitySeq = 0;
+let pageHidden = false;
+let resumeVisibility = null;
 
 function invalidateView() {
   if (invalid) return;
   invalid = true;
+  resumeVisibility?.resolve();
+  resumeVisibility = null;
   ++state.challengeRequestSeq;
   activeView = "";
   resetRoundState();
@@ -108,15 +112,35 @@ async function verifyView(expected) {
   if (!expected || !response.ok || (await response.json()).view !== expected) throw new Error("Session changed");
 }
 
+// A result checked before a tab switch cannot authorize the first paint.
+// Recheck identity once on return, never replay the underlying request.
+async function verifyForDisplay(expected) {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    if (pageHidden || document.hidden) {
+      resumeVisibility ??= Promise.withResolvers();
+      await resumeVisibility.promise;
+    }
+    if (invalid || pageHidden || document.hidden) break;
+    const seq = visibilitySeq;
+    await verifyView(expected);
+    if (!invalid && seq === visibilitySeq && !pageHidden && !document.hidden) return seq;
+  }
+  throw new Error("Session changed");
+}
+
 async function checkVisibleView() {
+  const seq = ++visibilitySeq;
+  if (!pageHidden && !document.hidden) {
+    resumeVisibility?.resolve();
+    resumeVisibility = null;
+  }
   if (invalid || !activeView) {
     document.querySelector(".shell").style.visibility = "";
     return;
   }
-  const seq = ++visibilitySeq;
   const shell = document.querySelector(".shell");
   shell.style.visibility = "hidden";
-  if (document.hidden) return;
+  if (pageHidden || document.hidden) return;
   try {
     await verifyView(activeView);
     if (!invalid && seq === visibilitySeq) shell.style.visibility = "";
@@ -127,11 +151,15 @@ async function checkVisibleView() {
 
 for (const target of [window, document]) target.addEventListener("bdfz:session-invalidated", invalidateView);
 window.addEventListener("pagehide", () => {
+  pageHidden = true;
   ++visibilitySeq;
   document.querySelector(".shell").style.visibility = "hidden";
   closeFeedbackModal();
 });
-window.addEventListener("pageshow", event => { if (event.persisted) void checkVisibleView(); });
+window.addEventListener("pageshow", event => {
+  pageHidden = false;
+  if (event.persisted) void checkVisibleView();
+});
 window.addEventListener("focus", checkVisibleView);
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) closeFeedbackModal();
@@ -149,8 +177,8 @@ async function readLastAnswer() {
     if (invalid) return;
     if (!response.ok) return showNotice(unavailable);
     const row = await response.json();
-    await verifyView(row.view);
-    if (invalid) return;
+    const verified = await verifyForDisplay(row.view);
+    if (invalid || verified !== visibilitySeq || pageHidden || document.hidden) return invalidateView();
     activeView = row.view;
     const options = row.prompt.options.map(option =>
       `<p>${escapeHtml(option.label)}　${renderOptionInlineText(row.prompt, option, termHeadword(row.prompt.termId))}</p>`
@@ -267,6 +295,7 @@ async function startChallenge(kind = state.kind, articleId = "", mode = "ladder"
   renderShell();
   try {
     await loadLeaderboard(kind, requestSeq);
+    if (invalid || requestSeq !== state.challengeRequestSeq) return;
     if (kind === MIXED_KIND && !state.articleId && mode !== "review") {
       revealInteractionTarget("articles", viewOptions);
       return;
@@ -291,6 +320,7 @@ async function loadLeaderboard(kind, requestSeq = state.challengeRequestSeq) {
 }
 
 async function loadNextQuestion(requestSeq = state.challengeRequestSeq, viewOptions = {}) {
+  if (invalid || requestSeq !== state.challengeRequestSeq) return;
   if (state.kind === MIXED_KIND && !state.articleId && state.mode !== "review") {
     renderShell();
     revealInteractionTarget("articles", viewOptions);
@@ -1274,8 +1304,10 @@ async function api(url, init = {}) {
   }
   const expected = activeView || payload.view;
   try {
-    await verifyView(expected);
-    if (invalid || (payload.view && payload.view !== expected)) throw new Error("Session changed");
+    const verified = await verifyForDisplay(expected);
+    if (seq !== state.challengeRequestSeq) throw new Error("Superseded request");
+    if (invalid || verified !== visibilitySeq || pageHidden || document.hidden ||
+        (payload.view && payload.view !== expected)) throw new Error("Session changed");
     activeView = expected;
   } catch (error) {
     if (seq === state.challengeRequestSeq) invalidateView();
