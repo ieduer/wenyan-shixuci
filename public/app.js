@@ -115,7 +115,8 @@ async function verifyView(expected) {
   const response = await fetch("/api/identity", { credentials: "include", cache: "no-store" });
   if (!expected || !response.ok || (await response.json()).view !== expected ||
       globalThis.window?.localStorage?.getItem("wy:logout:v2") !== marker) throw new Error("Session changed");
-  if (expected === "public" && marker?.startsWith("pending:")) localStorage.removeItem("wy:logout:v2");
+  // A verified guest or a different verified session retires the old refusal.
+  if (marker) localStorage.removeItem("wy:logout:v2");
 }
 
 // A result checked before a tab switch cannot authorize the first paint.
@@ -157,7 +158,6 @@ async function checkVisibleView() {
 
 // UC emits before logout. Hide other WY tabs even while the request is in flight.
 const logoutSignal = "wy:logout:v2";
-let handledLogout = "";
 // If logout precedes the first verified view, there is no safe old marker to compare.
 // The widget changes to guest even on failure, so require a fresh Worker confirmation.
 function watchLogout(marker) {
@@ -176,18 +176,22 @@ function watchLogout(marker) {
 for (const target of [window, document]) target.addEventListener("bdfz:session-invalidated", () => {
   try {
     // A verification failure hides the page but does not revoke the SDK session.
-    if (handledLogout && localStorage.getItem(logoutSignal) === handledLogout) return;
+    // An old tab can log out a later session. Never suppress that event based
+    // on a previous session marker. Preserve an unresolved logout in place.
+    const previous = localStorage.getItem(logoutSignal);
+    if (previous?.startsWith("pending:")) {
+      watchLogout(previous);
+      return invalidateView();
+    }
     const known = activeView && activeView !== "public";
     const marker = known ? activeView.slice(0, 16) : "pending:" + crypto.randomUUID();
     localStorage.setItem(logoutSignal, marker);
-    handledLogout = marker;
     if (!known) watchLogout(marker);
   } catch { /* Focus still revalidates. */ }
   invalidateView();
 });
 window.addEventListener("storage", event => {
   if (event.key === logoutSignal && event.newValue) {
-    handledLogout = event.newValue;
     invalidateView();
   }
 });
