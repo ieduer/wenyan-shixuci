@@ -257,14 +257,6 @@ interface RuntimeData {
   dataQuality: DataQualitySummary | null;
 }
 
-interface SessionState {
-  id: string;
-  alias: string;
-  displayName: string;
-  token: string;
-  isNew: boolean;
-}
-
 interface ChallengePromptPayload {
   challengeId: string;
   questionType: QuestionType;
@@ -293,11 +285,6 @@ interface ChallengeAnswerPayload {
   keys?: string[];
 }
 
-interface AuthContext {
-  session: UserCenterSession;
-  cookieHeader: string;
-}
-
 interface PlayerStateRow {
   session_id: string;
   kind: Kind;
@@ -316,7 +303,6 @@ interface PlayerStateRow {
   updated_at: string;
 }
 
-const SESSION_COOKIE = "wy_session";
 const DEV_SIGNING_SECRET = "local-dev-only-not-for-production";
 const ROUND_SIZE = 10;
 const ACTIVE_RUN_REUSE_MS = 12 * 60 * 60 * 1000;
@@ -371,7 +357,7 @@ export default {
     if (url.pathname.endsWith(".bak")) {
       response = json({ error: "Not found" }, 404);
     } else if (url.pathname.startsWith("/api/")) {
-      if (url.pathname === "/api/identity" || url.pathname === "/api/challenge/return") {
+      if (url.pathname === "/api/identity" || url.pathname === "/api/challenge/return" || url.pathname === "/api/challenge/draft") {
         // No activity logger, session upsert, synchronization or challenge creation on these reads.
         try {
           return await readCurrentView(request, env, url.pathname);
@@ -395,7 +381,9 @@ export default {
 
 function shouldLogActivity(url: URL, request: Request): boolean {
   if (request.method.toUpperCase() === "OPTIONS") return false;
-  if ((url.pathname === "/" || url.pathname === "/index.html") && url.searchParams.get("return") === "1") return false;
+  if ((url.pathname === "/" || url.pathname === "/index.html") && (url.searchParams.get("return") === "1" || url.searchParams.has("draft"))) return false;
+  if (url.pathname === "/api/bootstrap" || url.pathname === "/api/leaderboard") return false;
+  if (url.pathname.startsWith("/api/challenge/") && request.headers.get("X-WY-View") === "public") return false;
   if (url.pathname.startsWith("/api/")) return true;
   return request.method.toUpperCase() === "GET" && (url.pathname === "/" || url.pathname.endsWith(".html"));
 }
@@ -507,10 +495,8 @@ async function recordUserActivity(request: Request, env: Env, response: Response
   try {
     await ensureActivityLogSchema(env);
     const url = new URL(request.url);
-    const cookies = parseCookies(request.headers.get("Cookie") || "");
-    const sessionToken = cookies[SESSION_COOKIE] || "";
-    const sessionPayload = sessionToken ? await verifyToken(env, request, sessionToken).catch(() => null) : null;
-    const auth = await getAuthContext(request, env).catch(() => null);
+    const identity = await studyIdentity(request, env, true);
+    const auth = identity?.auth;
     const forwardedFor = auditHeader(request, "X-Forwarded-For", 500);
     const ip = auditHeader(request, "CF-Connecting-IP", 200)
       || auditHeader(request, "True-Client-IP", 200)
@@ -538,10 +524,10 @@ async function recordUserActivity(request: Request, env: Env, response: Response
       crypto.randomUUID(),
       eventType,
       action,
-      typeof sessionPayload?.sid === "string" ? sessionPayload.sid : null,
+      identity?.ownerId || null,
       auth?.user.slug || null,
       auth?.user.displayName || null,
-      sessionToken ? (await sha256Hex(`wy-session:${sessionToken}:${secret}`)).slice(0, 32) : null,
+      auth ? (await sha256Hex(`wy-session:${identity?.view}:${secret}`)).slice(0, 32) : null,
       deviceId,
       deviceId ? (await sha256Hex(`wy-device:${deviceId}:${secret}`)).slice(0, 32) : null,
       request.method.toUpperCase(),
@@ -587,106 +573,129 @@ function privateJson(payload: unknown, status = 200): Response {
   return response;
 }
 
-// A view marker only. Never use it to authenticate a request or select an owner.
-async function viewMarker(request: Request, env: Env, user: UserCenterUser | null, guestId: string) {
+// The UC context is derived by UC from its authenticated immutable user id.
+// Neither a browser field, a display slug nor a device session can select records.
+async function studyIdentity(request: Request, env: Env, profile = false) {
   const sessions = (request.headers.get("Cookie") || "").split(";")
     .map(part => part.trim()).filter(part => part.startsWith("bdfz_uc_session="));
-  if (user && (sessions.length !== 1 || !sessions[0].slice("bdfz_uc_session=".length))) {
-    throw new Error("Ambiguous session");
+  if (!sessions.length) return { ownerId: "", view: "public", auth: null };
+  if (sessions.length !== 1 || !sessions[0].slice("bdfz_uc_session=".length)) return null;
+  const cookieHeader = sessions[0];
+  try {
+    const response = await fetch(new URL("/api/learning-operations?context=1", env.USER_CENTER_ORIGIN), {
+      method: "GET", headers: { Cookie: cookieHeader, "Cache-Control": "no-store" }, redirect: "error",
+    });
+    if (!response.ok) return null;
+    const ctx = await response.json<{ ok: boolean; schemaVersion: string; scope: string }>();
+    if (ctx?.ok !== true || ctx.schemaVersion !== "bdfz-learning-operation-v1" ||
+        typeof ctx.scope !== "string" || !/^[a-f0-9]{64}$/.test(ctx.scope)) return null;
+    const ownerId = "wy2:" + await sha256Hex("wy-owner-v2:" + ctx.scope);
+    // The session marker rotates on re-login. Only the stable owner is stored.
+    const proof = await signToken(env, request, { type: "wy-view", ownerId, cookieHeader });
+    const auth = profile ? await getAuthContext(request, env) : null;
+    if (profile && !auth) return null;
+    return { ownerId, view: proof.split(".")[1], auth };
+  } catch {
+    return null;
   }
-  const proof = await signToken(env, request, {
-    type: "wy-view", subject: user ? [user.slug, sessions[0]] : [guestId],
-  });
-  return proof.split(".")[1];
 }
 
-async function checkedView(request: Request, env: Env, user: UserCenterUser | null, guestId: string) {
-  const view = await viewMarker(request, env, user, guestId);
+async function studyAccess(request: Request, env: Env, allowPublic = false) {
+  const identity = await studyIdentity(request, env, true);
+  if (!identity || (!allowPublic && !identity.auth)) return privateJson({ error: "請登入後再練習" }, 401);
   const expected = request.headers.get("X-WY-View");
-  return expected === null || expected === view ? view : null;
+  if ((!allowPublic || expected !== null) && expected !== identity.view) {
+    return privateJson({ error: "Session changed" }, 409);
+  }
+  return identity;
 }
 
 async function readCurrentView(request: Request, env: Env, path: string): Promise<Response> {
   if (request.method !== "GET") return privateJson({}, 405);
-  const auth = await getAuthContext(request, env);
-  const denied = () => privateJson({ error: "View unavailable" }, 403);
-  let guestId = "";
-  if (!auth) {
-    if (path !== "/api/identity") return denied();
-    const session = parseCookies(request.headers.get("Cookie") || "")[SESSION_COOKIE];
-    const guest = session && await verifyToken(env, request, session);
-    if (!guest || guest.type !== "session" || typeof guest.sid !== "string") return denied();
-    guestId = guest.sid;
-  }
-  const view = await viewMarker(request, env, auth?.user || null, guestId);
+  const identity = await studyIdentity(request, env);
+  if (!identity) return privateJson({ error: "無法確認登入狀態" }, 401);
+  const { ownerId, view } = identity;
   if (path === "/api/identity") return privateJson({ view });
-  if (!auth) return denied();
-  const receipt = request.headers.get("X-WY-Return") || "";
-  if (!receipt || receipt.length > 2048) return denied();
-  const proof = await verifyToken(env, request, receipt).catch(() => null);
-  if (!proof || proof.type !== "wy-return" || proof.view !== view ||
-      typeof proof.exp !== "number" || proof.exp <= Date.now() / 1000 ||
-      typeof proof.iid !== "string" || typeof proof.rid !== "string") return denied();
-  const row = await env.DB.prepare(
-    `SELECT prompt_json, answer_json, submitted_answer_json, correct
-     FROM challenge_items WHERE id = ? AND run_id = ? AND session_id = ? AND answered_at IS NOT NULL`
-  ).bind(proof.iid, proof.rid, `auth:${auth.user.slug}`).first<Record<string, unknown>>();
-  if (!row || await answerDigest(row) !== proof.digest) return denied();
-  const prompt = safeParseObject(row.prompt_json);
-  const key = (answerKeysData as Record<string, AnswerKeyRecord>)[String(prompt.challengeId)];
-  return privateJson({
-    view, prompt, submitted: safeParseObject(row.submitted_answer_json),
-    answer: safeParseObject(row.answer_json), correct: Number(row.correct) === 1,
-    explanation: key && await sha256Hex(JSON.stringify(key)) === proof.key ? key.explanation : null,
+  if (!ownerId) return privateJson({ error: "請登入後查閱" }, 401);
+  const expected = request.headers.get("X-WY-View");
+  if (expected && expected !== view) return privateJson({}, 409);
+  if (path === "/api/challenge/draft") {
+    if (expected !== view) return privateJson({}, 409);
+    const id = new URL(request.url).searchParams.get("id") || "";
+    const row = await env.DB.prepare(
+      "SELECT run_id, prompt_json FROM challenge_items WHERE id = ? AND session_id = ? AND answered_at IS NULL"
+    ).bind(id, ownerId).first<{ run_id: string; prompt_json: string }>();
+    const run = row && await getRun(env, row.run_id, ownerId);
+    if (!row || !run || run.status !== "active") return privateJson({ error: "請核對作答紀錄" }, 404);
+    const answerToken = await signToken(env, request, {
+      type: "answer", sid: ownerId, rid: row.run_id, iid: id, exp: Math.floor(Date.now() / 1000) + 600,
+    });
+    return privateJson({ view, run: summarizeRun(run), item: { id, prompt: safeParseObject(row.prompt_json), answerToken } });
+  }
+  const cursor = new URL(request.url).searchParams.get("before");
+  if (cursor && !/^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\|[a-zA-Z0-9_-]{1,100}$/.test(cursor)) {
+    return privateJson({}, 400);
+  }
+  const [stamp, id] = cursor?.split("|") || ["", ""];
+  const { results } = await env.DB.prepare(
+    `SELECT id, run_id, kind, prompt_json, answer_json, submitted_answer_json, correct, score, answered_at
+     FROM challenge_items WHERE session_id = ? AND answered_at IS NOT NULL
+       AND (? = '' OR (answered_at, id) < (?, ?))
+     ORDER BY answered_at DESC, id DESC LIMIT 21`
+  ).bind(ownerId, stamp, stamp, id).all<Record<string, unknown>>();
+  const rows = results.slice(0, 20).map(row => {
+    const stored = safeParseObject(row.submitted_answer_json);
+    return {
+      id: row.id, kind: row.kind, at: row.answered_at,
+      prompt: safeParseObject(row.prompt_json), submitted: { label: stored.label, keys: stored.keys },
+      answer: safeParseObject(row.answer_json), correct: Number(row.correct) === 1, score: row.score,
+      feedback: stored.feedback || null,
+    };
   });
-}
-
-function answerDigest(row: Record<string, unknown>) {
-  return sha256Hex(JSON.stringify([row.prompt_json, row.answer_json, row.submitted_answer_json, Number(row.correct)]));
+  const last = rows.at(-1);
+  const progress = await env.DB.prepare(
+    `SELECT COUNT(*) AS answered, COUNT(DISTINCT run_id) AS runs,
+            COALESCE(SUM(correct), 0) AS correct
+     FROM challenge_items WHERE session_id = ? AND answered_at IS NOT NULL`
+  ).bind(ownerId).first();
+  const pending = await env.DB.prepare(
+    "SELECT id FROM challenge_items WHERE session_id = ? AND answered_at IS NULL"
+  ).bind(ownerId).all<{ id: string }>();
+  return privateJson({ view, ownerId, rows, progress, pending: pending.results.map(row => row.id),
+    before: results.length > rows.length && last ? last.at + "|" + last.id : null });
 }
 
 async function routeApi(request: Request, env: Env, url: URL): Promise<Response> {
   try {
     const path = url.pathname;
     const method = request.method.toUpperCase();
-    if (method === "GET" && path === "/api/bootstrap") return handleBootstrap(request, env);
-    if (method === "GET" && path === "/api/challenge/next") return handleChallengeNext(request, env, url);
-    if (method === "POST" && path === "/api/challenge/answer") return handleChallengeAnswer(request, env);
-    if (method === "GET" && path.startsWith("/api/term/")) return handleTerm(request, env, path.slice("/api/term/".length));
-    if (method === "GET" && path === "/api/leaderboard") return handleLeaderboard(request, env, url);
-    if (method === "POST" && path === "/api/report/finalize") return handleReportFinalize(request, env);
-    if (method === "GET" && path.startsWith("/api/report/")) return handleReportGet(request, env, path.slice("/api/report/".length), url);
-    if (method === "POST" && path === "/api/feedback") return handleFeedbackSubmit(request, env);
+    if (method === "GET" && path === "/api/bootstrap") return await handleBootstrap(request, env);
+    if (method === "GET" && path === "/api/challenge/next") return await handleChallengeNext(request, env, url);
+    if (method === "POST" && path === "/api/challenge/answer") return await handleChallengeAnswer(request, env);
+    if (method === "GET" && path.startsWith("/api/term/")) return await handleTerm(request, env, path.slice("/api/term/".length));
+    if (method === "GET" && path === "/api/leaderboard") return await handleLeaderboard(request, env, url);
+    if (method === "POST" && path === "/api/report/finalize") return await handleReportFinalize(request, env);
+    if (method === "GET" && path.startsWith("/api/report/")) return await handleReportGet(request, env, path.slice("/api/report/".length), url);
+    if (method === "POST" && path === "/api/feedback") return await handleFeedbackSubmit(request, env);
     if ((method === "GET" || method === "HEAD") && path.startsWith("/api/feedback/file/")) {
-      return handleFeedbackFile(request, env, path.slice("/api/feedback/file/".length));
+      return await handleFeedbackFile(request, env, path.slice("/api/feedback/file/".length));
     }
     return json({ error: "Not found" }, 404);
   } catch (error) {
     console.error("api error", error);
-    return json(
-      {
-        error: "Internal error",
-        detail: error instanceof Error ? error.message : String(error),
-      },
-      500
-    );
+    return json({ error: "Internal error" }, 500);
   }
 }
 
 async function handleBootstrap(request: Request, env: Env): Promise<Response> {
   const runtime = await loadRuntime(env, request);
-  const sessionState = await ensureAnonSession(request, env);
-  const auth = await getAuthContext(request, env);
-  const view = await checkedView(request, env, auth?.user || null, sessionState.id);
-  if (!view) return privateJson({ error: "Session changed" }, 409);
-  const owner = await resolveOwnerSession(env, sessionState, auth?.user || null);
-  if (auth) {
-    await flushSyncOutbox(env, owner.ownerId, auth.user.slug, auth.cookieHeader);
-  }
-  const gaokaoState = await getPlayerState(env, owner.ownerId, GAOKAO_KIND);
-  const mixedState = await getPlayerState(env, owner.ownerId, MIXED_KIND);
-  const contentState = await getPlayerState(env, owner.ownerId, "content_word");
-  const functionState = await getPlayerState(env, owner.ownerId, "function_word");
+  const owner = await studyAccess(request, env, true);
+  if (owner instanceof Response) return owner;
+  const { auth, view } = owner;
+  const gaokaoState = await getPlayerState(env, owner.ownerId, GAOKAO_KIND, true);
+  const mixedState = await getPlayerState(env, owner.ownerId, MIXED_KIND, true);
+  const contentState = await getPlayerState(env, owner.ownerId, "content_word", true);
+  const functionState = await getPlayerState(env, owner.ownerId, "function_word", true);
   const leaderboard = await loadLeaderboard(env, GAOKAO_KIND, owner.ownerId);
   const manifestStats = runtime.dataQuality?.manifest_stats || {};
   const response = json(
@@ -702,7 +711,7 @@ async function handleBootstrap(request: Request, env: Env): Promise<Response> {
       auth: auth
         ? {
             authenticated: true,
-            user: auth.user,
+            user: { displayName: auth.user.displayName, slug: auth.user.slug },
           }
         : { authenticated: false, user: null },
       player: {
@@ -748,22 +757,63 @@ async function handleBootstrap(request: Request, env: Env): Promise<Response> {
     },
     200
   );
-  if (sessionState.isNew) {
-    response.headers.append("Set-Cookie", buildSessionCookie(env, request, sessionState.token));
-  }
   return response;
+}
+
+function buildPrompt(bankItem: BankItem, kind: Kind, runArticleId: string): ChallengePromptPayload {
+  const senseKey = buildSenseKey(bankItem);
+  const prompt: ChallengePromptPayload = {
+    challengeId: bankItem.challenge_id,
+    questionType: bankItem.question_type,
+    kind,
+    termKind: (bankItem.source_meta?.term_kind || bankItem.term_kind || bankItem.kind) as "function_word" | "content_word",
+    termId: bankItem.term_id,
+    termIds: bankItem.term_ids && bankItem.term_ids.length ? bankItem.term_ids : [bankItem.term_id],
+    senseKey,
+    priorityLevel: bankItem.priority_level,
+    sourceKind: bankItem.source_kind,
+    sourceLabel: bankItem.source_label,
+    sourceTitle: bankItem.source_title,
+    articleId: cleanString(String(bankItem.article_id || bankItem.source_meta?.article_id || runArticleId || ""), 120),
+    articleTitle: cleanString(String(bankItem.article_title || bankItem.source_meta?.article_title || bankItem.source_title || ""), 120),
+    sourceMeta: bankItem.source_meta,
+    stem: bankItem.stem,
+    sentence: bankItem.sentence,
+    passage: bankItem.passage,
+    contextWindow: bankItem.context_window || [],
+    options: bankItem.options,
+    responseMode: bankItem.response_mode || "single_select",
+  };
+  return prompt;
+}
+
+async function guestQuestion(request: Request, env: Env, url: URL, runtime: RuntimeData): Promise<Response> {
+  const kind = canonicalKind(url.searchParams.get("kind"));
+  const article = cleanString(url.searchParams.get("articleId"), 120);
+  const pool = kind === MIXED_KIND
+    ? (runtime.textbookArticleBank[article]?.items || []).filter(item => ARTICLE_QUESTION_TYPES.includes(item.question_type))
+    : kind === GAOKAO_KIND ? GAOKAO_QUESTION_TYPES.flatMap(type => runtime.examQuestions.challenge_bank[type] || [])
+      .filter(item => item.source_kind === "exam") : [];
+  const available = pool.filter(item => runtime.answerKeys[item.challenge_id]);
+  const index = Number(url.searchParams.get("index")) >>> 0;
+  const item = available[index % available.length];
+  if (!item) return privateJson({ error: "暫無練習題" }, 404);
+  const id = crypto.randomUUID();
+  const answerToken = await signToken(env, request, {
+    type: "guest-item", iid: id, challenge: item.challenge_id, mode: item.response_mode || "single_select",
+    exp: Math.floor(Date.now() / 1000) + 600,
+  });
+  return privateJson({ view: "public", item: { id, prompt: buildPrompt(item, kind, article), answerToken } });
 }
 
 async function handleChallengeNext(request: Request, env: Env, url: URL): Promise<Response> {
   const runtime = await loadRuntime(env, request);
-  const sessionState = await ensureAnonSession(request, env);
-  const auth = await getAuthContext(request, env);
-  const view = await checkedView(request, env, auth?.user || null, sessionState.id);
-  if (!view) return privateJson({ error: "Session changed" }, 409);
-  const owner = await resolveOwnerSession(env, sessionState, auth?.user || null);
-  if (auth) {
-    await flushSyncOutbox(env, owner.ownerId, auth.user.slug, auth.cookieHeader);
-  }
+  const owner = await studyAccess(request, env, true);
+  if (owner instanceof Response) return owner;
+  if (!request.headers.get("X-WY-View")) return privateJson({}, 409);
+  const { auth } = owner;
+  if (!auth) return guestQuestion(request, env, url, runtime);
+  await upsertOwnerSession(env, owner.ownerId, auth.user.slug, auth.user.displayName || auth.user.slug);
 
   const kind = canonicalKind(url.searchParams.get("kind"));
   const mode = canonicalMode(url.searchParams.get("mode"));
@@ -781,7 +831,8 @@ async function handleChallengeNext(request: Request, env: Env, url: URL): Promis
       : null;
   if (!runRow) {
     runRow = await findActiveRun(env, owner.ownerId, kind, mode, kind === MIXED_KIND ? "article" : "", activeArticleId);
-    if (runRow && !requestedRunId && !isReusableActiveRun(runRow)) {
+    if (runRow && !requestedRunId && !isReusableActiveRun(runRow) &&
+        !(await getLatestPendingRunItem(env, String(runRow.id), owner.ownerId))) {
       await retireRun(env, String(runRow.id || ""), owner.ownerId);
       runRow = null;
     }
@@ -861,18 +912,7 @@ async function handleChallengeNext(request: Request, env: Env, url: URL): Promis
     );
   }
 
-  await prunePendingRunItems(env, runId, owner.ownerId);
-  let pendingItem = await getLatestPendingRunItem(env, runId, owner.ownerId);
-  let discardedPendingCount = 0;
-  while (
-    pendingItem &&
-    !runtime.answerKeys[pendingItem.prompt.challengeId] &&
-    discardedPendingCount < 12
-  ) {
-    await discardPendingRunItem(env, pendingItem.id, owner.ownerId);
-    discardedPendingCount += 1;
-    pendingItem = await getLatestPendingRunItem(env, runId, owner.ownerId);
-  }
+  const pendingItem = await getLatestPendingRunItem(env, runId, owner.ownerId);
   if (pendingItem) {
     const answerToken = await signToken(env, request, {
       type: "answer",
@@ -895,9 +935,6 @@ async function handleChallengeNext(request: Request, env: Env, url: URL): Promis
       },
       200
     );
-    if (sessionState.isNew) {
-      pendingResponse.headers.append("Set-Cookie", buildSessionCookie(env, request, sessionState.token));
-    }
     return pendingResponse;
   }
 
@@ -947,29 +984,8 @@ async function handleChallengeNext(request: Request, env: Env, url: URL): Promis
     return json({ error: `Missing answer key for ${bankItem.challenge_id}` }, 500);
   }
 
-  const senseKey = buildSenseKey(bankItem);
-  const prompt: ChallengePromptPayload = {
-    challengeId: bankItem.challenge_id,
-    questionType: bankItem.question_type,
-    kind,
-    termKind: (bankItem.source_meta?.term_kind || bankItem.term_kind || bankItem.kind) as "function_word" | "content_word",
-    termId: bankItem.term_id,
-    termIds: bankItem.term_ids && bankItem.term_ids.length ? bankItem.term_ids : [bankItem.term_id],
-    senseKey,
-    priorityLevel: bankItem.priority_level,
-    sourceKind: bankItem.source_kind,
-    sourceLabel: bankItem.source_label,
-    sourceTitle: bankItem.source_title,
-    articleId: cleanString(String(bankItem.article_id || bankItem.source_meta?.article_id || runArticleId || ""), 120),
-    articleTitle: cleanString(String(bankItem.article_title || bankItem.source_meta?.article_title || bankItem.source_title || ""), 120),
-    sourceMeta: bankItem.source_meta,
-    stem: bankItem.stem,
-    sentence: bankItem.sentence,
-    passage: bankItem.passage,
-    contextWindow: bankItem.context_window || [],
-    options: bankItem.options,
-    responseMode: bankItem.response_mode || "single_select",
-  };
+  const prompt = buildPrompt(bankItem, kind, runArticleId);
+  const senseKey = prompt.senseKey;
   const answer: BankAnswer = { label: answerKey.correct_label };
   const itemId = crypto.randomUUID();
   await env.DB.prepare(
@@ -1016,24 +1032,17 @@ async function handleChallengeNext(request: Request, env: Env, url: URL): Promis
     },
     200
   );
-  if (sessionState.isNew) {
-    response.headers.append("Set-Cookie", buildSessionCookie(env, request, sessionState.token));
-  }
   return response;
 }
 
 async function handleChallengeAnswer(request: Request, env: Env): Promise<Response> {
   const runtime = await loadRuntime(env, request);
-  const sessionState = await ensureAnonSession(request, env);
-  const auth = await getAuthContext(request, env);
-  const view = await checkedView(request, env, auth?.user || null, sessionState.id);
-  if (!view) return privateJson({ error: "Session changed" }, 409);
-  const owner = await resolveOwnerSession(env, sessionState, auth?.user || null);
-  if (auth) {
-    await flushSyncOutbox(env, owner.ownerId, auth.user.slug, auth.cookieHeader);
-  }
+  const owner = await studyAccess(request, env, true);
+  if (owner instanceof Response) return owner;
+  if (!request.headers.get("X-WY-View")) return privateJson({}, 409);
+  const { auth, view } = owner;
   const ipHash = await sha256Hex(request.headers.get("CF-Connecting-IP") || "");
-  if (!(await enforceRateLimit(env, sessionState.id, auth?.user.slug || "", ipHash))) {
+  if (auth && !(await enforceRateLimit(env, owner.ownerId, auth?.user.slug || "", ipHash))) {
     return json({ error: "Too many submissions. Wait a moment and try again." }, 429);
   }
 
@@ -1047,6 +1056,14 @@ async function handleChallengeAnswer(request: Request, env: Env): Promise<Respon
     return json({ error: "answerToken and answer are required" }, 400);
   }
   const tokenPayload = await verifyToken(env, request, answerToken);
+  if (!auth) {
+    if (tokenPayload?.type !== "guest-item") return privateJson({ error: "練習已過期" }, 400);
+    const answerKey = runtime.answerKeys[String(tokenPayload.challenge)];
+    if (!answerKey) return privateJson({}, 404);
+    const correctAnswer = { label: answerKey.correct_label };
+    const correct = evaluateAnswer(tokenPayload.mode === "multi_select" ? "multi_select" : "single_select", correctAnswer, submitted);
+    return privateJson({ view, itemId: tokenPayload.iid, result: { correct, correctAnswer, submittedAnswer: submitted, answerKey } });
+  }
   if (
     !tokenPayload ||
     tokenPayload.type !== "answer" ||
@@ -1054,7 +1071,7 @@ async function handleChallengeAnswer(request: Request, env: Env): Promise<Respon
     typeof tokenPayload.rid !== "string" ||
     typeof tokenPayload.iid !== "string"
   ) {
-    await logAbuseEvent(env, sessionState.id, auth?.user.slug || "", ipHash, "invalid_answer_token", {
+    await logAbuseEvent(env, owner.ownerId, auth?.user.slug || "", ipHash, "invalid_answer_token", {
       answerTokenPresent: Boolean(answerToken),
     });
     return json({ error: "Invalid or expired answer token" }, 401);
@@ -1072,28 +1089,14 @@ async function handleChallengeAnswer(request: Request, env: Env): Promise<Respon
 
   const prompt = safeParseObject(row.prompt_json) as unknown as ChallengePromptPayload;
   const answer = safeParseObject(row.answer_json) as unknown as BankAnswer;
-  const answerKey = runtime.answerKeys[prompt.challengeId];
-  if (!answerKey) {
-    await discardPendingRunItem(env, String(row.id), owner.ownerId);
-    const run = await getRun(env, String(row.run_id), owner.ownerId);
-    const playerState = await getPlayerState(env, owner.ownerId, String(row.kind || prompt.kind || "content_word") as Kind);
-    return json(
-      {
-        ok: true,
-        staleItem: true,
-        result: null,
-        run: run ? summarizeRun(run) : null,
-        badges: [],
-        roundCompleted: false,
-        round: null,
-        player: summarizePlayerState(playerState),
-        report: null,
-      },
-      200
-    );
+  const snapshot = safeParseObject(row.submitted_answer_json).feedback as AnswerKeyRecord | undefined;
+  const answerKey = row.answered_at ? snapshot : runtime.answerKeys[prompt.challengeId];
+  if (row.answered_at && !answerKey) return privateJson({ error: "請至作答紀錄查閱原判" }, 422);
+  if (!answerKey || answer.label !== answerKey.correct_label) {
+    return privateJson({ error: "此題已更新，原草稿保留，未評分" }, 422);
   }
   if (row.answered_at) {
-    const storedSubmitted = safeParseObject(row.submitted_answer_json) as unknown as ChallengeAnswerPayload;
+    const storedSubmitted = normalizeSubmittedAnswer(safeParseObject(row.submitted_answer_json)) || {};
     const relevantTermIds = resolveRelevantTermIds(prompt, answer, storedSubmitted || {});
     const run = await getRun(env, String(row.run_id), owner.ownerId);
     const playerState = await getPlayerState(env, owner.ownerId, String(row.kind || prompt.kind || "content_word") as Kind);
@@ -1101,7 +1104,7 @@ async function handleChallengeAnswer(request: Request, env: Env): Promise<Respon
     return json(
       {
         ok: true,
-        alreadyAnswered: true,
+        view, itemId: row.id, alreadyAnswered: true,
         result: {
           correct: Number(row.correct || 0) === 1,
           scoreDelta: Number(row.score || 0),
@@ -1127,13 +1130,16 @@ async function handleChallengeAnswer(request: Request, env: Env): Promise<Respon
   const relevantTermIds = resolveRelevantTermIds(prompt, answer, submitted);
   const scoreDelta = scoreForAnswer(prompt.questionType, correct);
 
-  await env.DB.prepare(
+  // Freeze the exact feedback with the response. A racing POST cannot score twice.
+  const stored = JSON.stringify({ ...submitted, feedback: answerKey });
+  const updated = await env.DB.prepare(
     `UPDATE challenge_items
      SET submitted_answer_json = ?, score = ?, correct = ?, answered_at = CURRENT_TIMESTAMP
-     WHERE id = ?`
+     WHERE id = ? AND session_id = ? AND answered_at IS NULL`
   )
-    .bind(JSON.stringify(submitted), scoreDelta, correct ? 1 : 0, String(row.id))
+    .bind(stored, scoreDelta, correct ? 1 : 0, String(row.id), owner.ownerId)
     .run();
+  if (updated.meta.changes !== 1) return privateJson({ error: "請至作答紀錄核對，勿重送" }, 422);
 
   await updateRunAfterAnswer(env, String(row.run_id), scoreDelta, correct);
   await updateMasteryRows(env, owner.ownerId, relevantTermIds, String(row.sense_key), String(row.question_type), correct);
@@ -1159,13 +1165,7 @@ async function handleChallengeAnswer(request: Request, env: Env): Promise<Respon
   return json(
     {
       ok: true,
-      // Only the original successful submission may produce a short-lived read receipt.
-      returnReceipt: auth && request.headers.has("X-WY-View") ? await signToken(env, request, {
-        type: "wy-return", view, iid: row.id, rid: row.run_id,
-        exp: Math.floor(Date.now() / 1000) + 600,
-        digest: await answerDigest({ ...row, submitted_answer_json: JSON.stringify(submitted), correct }),
-        key: await sha256Hex(JSON.stringify(answerKey)),
-      }) : null,
+      view, itemId: row.id,
       result: {
         correct,
         scoreDelta,
@@ -1214,30 +1214,18 @@ async function handleTerm(request: Request, env: Env, rawTermId: string): Promis
 }
 
 async function handleLeaderboard(request: Request, env: Env, url: URL): Promise<Response> {
-  const sessionState = await ensureAnonSession(request, env);
-  const auth = await getAuthContext(request, env);
-  const view = await checkedView(request, env, auth?.user || null, sessionState.id);
-  if (!view) return privateJson({ error: "Session changed" }, 409);
-  const owner = await resolveOwnerSession(env, sessionState, auth?.user || null);
-  if (auth) {
-    await flushSyncOutbox(env, owner.ownerId, auth.user.slug, auth.cookieHeader);
-  }
+  const owner = await studyAccess(request, env, true);
+  if (owner instanceof Response) return owner;
   const kind = canonicalKind(url.searchParams.get("kind"));
   const limit = clampNumber(Number(url.searchParams.get("limit") || 10), 1, 30);
   const response = json(await loadLeaderboard(env, kind, owner.ownerId, limit), 200);
-  if (sessionState.isNew) {
-    response.headers.append("Set-Cookie", buildSessionCookie(env, request, sessionState.token));
-  }
   return response;
 }
 
 async function handleReportFinalize(request: Request, env: Env): Promise<Response> {
-  const sessionState = await ensureAnonSession(request, env);
-  const auth = await getAuthContext(request, env);
-  const owner = await resolveOwnerSession(env, sessionState, auth?.user || null);
-  if (auth) {
-    await flushSyncOutbox(env, owner.ownerId, auth.user.slug, auth.cookieHeader);
-  }
+  const owner = await studyAccess(request, env);
+  if (owner instanceof Response) return owner;
+  const { auth } = owner;
   const body = (await request.json().catch(() => null)) as Record<string, unknown> | null;
   const runId = cleanString(body?.runId, 80);
   if (!runId) {
@@ -1330,15 +1318,15 @@ async function handleReportFinalize(request: Request, env: Env): Promise<Respons
     .run();
 
   if (auth) {
-    await queueSyncEvent(env, owner.ownerId, auth.user.slug, "progress_sync", buildProgressSyncPayload(run, accuracy));
-    await queueSyncEvent(
+    const progressId = await queueSyncEvent(env, owner.ownerId, auth.user.slug, "progress_sync", buildProgressSyncPayload(run, accuracy));
+    const eventId = await queueSyncEvent(
       env,
       owner.ownerId,
       auth.user.slug,
       "mastery_report",
       buildMasterySyncPayload(run, accuracy, reportId)
     );
-    await flushSyncOutbox(env, owner.ownerId, auth.user.slug, auth.cookieHeader);
+    await flushSyncOutbox(env, owner.ownerId, auth.user.slug, auth.cookieHeader, [progressId, eventId]);
   }
 
   return json(
@@ -1354,12 +1342,10 @@ async function handleReportFinalize(request: Request, env: Env): Promise<Respons
 }
 
 async function handleReportGet(request: Request, env: Env, reportId: string, url: URL): Promise<Response> {
-  const sessionState = await ensureAnonSession(request, env);
-  const auth = await getAuthContext(request, env);
-  const owner = await resolveOwnerSession(env, sessionState, auth?.user || null);
-  if (auth) {
-    await flushSyncOutbox(env, owner.ownerId, auth.user.slug, auth.cookieHeader);
-  }
+  const owner = await studyAccess(request, env, true);
+  if (owner instanceof Response) return owner;
+  const { auth } = owner;
+  if (!auth) return privateJson({}, 401);
   const report = await env.DB.prepare(
     `SELECT id, session_id, report_markdown_key, report_json_key, download_count
      FROM session_reports WHERE id = ? AND session_id = ?`
@@ -1384,14 +1370,14 @@ async function handleReportGet(request: Request, env: Env, reportId: string, url
     .run();
 
   if (auth) {
-    await queueSyncEvent(
+    const eventId = await queueSyncEvent(
       env,
       owner.ownerId,
       auth.user.slug,
       "download_record",
       buildDownloadSyncPayload(reportId, format)
     );
-    await flushSyncOutbox(env, owner.ownerId, auth.user.slug, auth.cookieHeader);
+    await flushSyncOutbox(env, owner.ownerId, auth.user.slug, auth.cookieHeader, [eventId]);
   }
 
   const headers = new Headers();
@@ -1404,11 +1390,9 @@ async function handleReportGet(request: Request, env: Env, reportId: string, url
 }
 
 async function handleFeedbackSubmit(request: Request, env: Env): Promise<Response> {
-  const sessionState = await ensureAnonSession(request, env);
-  const auth = await getAuthContext(request, env);
-  const view = await checkedView(request, env, auth?.user || null, sessionState.id);
-  if (!view) return privateJson({ error: "Session changed" }, 409);
-  const owner = await resolveOwnerSession(env, sessionState, auth?.user || null);
+  const owner = await studyAccess(request, env);
+  if (owner instanceof Response) return owner;
+  const { auth } = owner;
   const origin = new URL(request.url).origin;
   const ipRaw = cleanString(request.headers.get("CF-Connecting-IP") || request.headers.get("x-forwarded-for"), 200);
   const ipHash = ipRaw ? await sha256Hex(`feedback:${ipRaw}`) : "";
@@ -1429,7 +1413,7 @@ async function handleFeedbackSubmit(request: Request, env: Env): Promise<Respons
   const reporterName =
     anonymous
       ? "匿名"
-      : requestedReporter || cleanInlineText(auth?.user?.displayName || auth?.user?.slug || sessionState.alias || "匿名");
+      : requestedReporter || cleanInlineText(auth?.user?.displayName || auth?.user?.slug || "匿名");
 
   const feedbackId = crypto.randomUUID();
   const screenshotFile = asUploadedFile(form.get("screenshot"));
@@ -2365,24 +2349,6 @@ function buildReportMarkdown(
   return lines.join("\n");
 }
 
-async function resolveOwnerSession(
-  env: Env,
-  sessionState: SessionState,
-  user: UserCenterUser | null
-): Promise<{ ownerId: string; displayName: string }> {
-  if (!user?.slug) {
-    await upsertOwnerSession(env, sessionState.id, sessionState.alias, sessionState.displayName);
-    return {
-      ownerId: sessionState.id,
-      displayName: sessionState.displayName || sessionState.alias,
-    };
-  }
-  const ownerId = `auth:${user.slug}`;
-  const displayName = cleanString(user.displayName || user.slug, 80) || user.slug;
-  await upsertOwnerSession(env, ownerId, user.slug, displayName);
-  return { ownerId, displayName };
-}
-
 async function upsertOwnerSession(env: Env, ownerId: string, alias: string, displayName: string): Promise<void> {
   await env.DB.prepare(
     `INSERT INTO anon_sessions (id, alias, display_name, created_at, last_seen_at)
@@ -2393,7 +2359,7 @@ async function upsertOwnerSession(env: Env, ownerId: string, alias: string, disp
     .run();
 }
 
-async function getPlayerState(env: Env, sessionId: string, kind: Kind): Promise<PlayerStateRow> {
+async function getPlayerState(env: Env, sessionId: string, kind: Kind, readOnly = false): Promise<PlayerStateRow> {
   const existing = await env.DB.prepare(
     `SELECT session_id, kind, tier_index, highest_tier_index, rounds_played, perfect_rounds, total_answered, total_correct, perfect_streak, last_run_id, last_round_answered, last_round_correct, last_result, updated_at,
             COALESCE((
@@ -2408,7 +2374,7 @@ async function getPlayerState(env: Env, sessionId: string, kind: Kind): Promise<
   )
     .bind(sessionId, kind)
     .first<PlayerStateRow>();
-  if (existing) return normalizePlayerState(existing, kind, sessionId);
+  if (existing || readOnly) return normalizePlayerState(existing || ({} as PlayerStateRow), kind, sessionId);
 
   await env.DB.prepare(
     `INSERT INTO player_kind_state
@@ -2570,33 +2536,6 @@ async function getLatestPendingRunItem(
   };
 }
 
-async function prunePendingRunItems(env: Env, runId: string, sessionId: string): Promise<void> {
-  await env.DB.prepare(
-    `DELETE FROM challenge_items
-     WHERE id IN (
-       SELECT id
-       FROM (
-         SELECT id,
-                ROW_NUMBER() OVER (PARTITION BY run_id ORDER BY created_at DESC, id DESC) AS rn
-         FROM challenge_items
-         WHERE run_id = ? AND session_id = ? AND answered_at IS NULL
-       ) ranked
-       WHERE rn > 1
-     )`
-  )
-    .bind(runId, sessionId)
-    .run();
-}
-
-async function discardPendingRunItem(env: Env, itemId: string, sessionId: string): Promise<void> {
-  if (!itemId) return;
-  await env.DB.prepare(
-    `DELETE FROM challenge_items WHERE id = ? AND session_id = ? AND answered_at IS NULL`
-  )
-    .bind(itemId, sessionId)
-    .run();
-}
-
 async function getLastRunPrompt(env: Env, runId: string, sessionId: string): Promise<ChallengePromptPayload | null> {
   const row = await env.DB.prepare(
     `SELECT prompt_json
@@ -2746,9 +2685,9 @@ async function finalizeRunReport(
     .bind(reportId, String(run.id), sessionId)
     .run();
   if (auth) {
-    await queueSyncEvent(env, sessionId, auth.user.slug, "progress_sync", buildProgressSyncPayload(run, accuracy));
-    await queueSyncEvent(env, sessionId, auth.user.slug, "mastery_report", buildMasterySyncPayload(run, accuracy, reportId));
-    await flushSyncOutbox(env, sessionId, auth.user.slug, cookieHeader);
+    const progressId = await queueSyncEvent(env, sessionId, auth.user.slug, "progress_sync", buildProgressSyncPayload(run, accuracy));
+    const eventId = await queueSyncEvent(env, sessionId, auth.user.slug, "mastery_report", buildMasterySyncPayload(run, accuracy, reportId));
+    await flushSyncOutbox(env, sessionId, auth.user.slug, cookieHeader, [progressId, eventId]);
   }
   return {
     reportId,
@@ -2921,6 +2860,15 @@ async function loadLeaderboard(
     readScopedLeaderboard(env, kind, "weekly", ownerId, safeLimit),
     readScopedLeaderboard(env, kind, "daily", ownerId, safeLimit),
   ]);
+  // Use response-local labels, never expose stable account or draft identifiers.
+  for (const list of [total, weekly, daily]) {
+    const labels = new Map<string, string>();
+    for (const row of new Set([...list.top, ...(list.me ? [list.me] : [])])) {
+      const id = String(row.sessionId);
+      if (!labels.has(id)) labels.set(id, String(labels.size + 1));
+      row.sessionId = labels.get(id);
+    }
+  }
   return {
     kind,
     period: { dailyKey, weeklyKey },
@@ -2937,11 +2885,12 @@ async function loadLeaderboard(
 }
 
 async function getAuthContext(request: Request, env: Env): Promise<{ user: UserCenterUser; cookieHeader: string } | null> {
-  const cookieHeader = request.headers.get("Cookie") || "";
-  if (!cookieHeader.includes("bdfz_uc_session=")) return null;
+  const cookieHeader = (request.headers.get("Cookie") || "").split(";")
+    .map(part => part.trim()).find(part => part.startsWith("bdfz_uc_session="));
+  if (!cookieHeader) return null;
   const response = await fetch(env.USER_CENTER_SESSION_ENDPOINT, {
     method: "GET",
-    headers: { Cookie: cookieHeader },
+    headers: { Cookie: cookieHeader }, redirect: "error",
   });
   if (!response.ok) return null;
   const payload = (await response.json().catch(() => null)) as UserCenterSession | null;
@@ -2958,24 +2907,27 @@ async function queueSyncEvent(
   authSubject: string,
   eventType: string,
   payload: Record<string, unknown>
-): Promise<void> {
+): Promise<string> {
+  const id = crypto.randomUUID();
   await env.DB.prepare(
     `INSERT INTO sync_outbox (id, session_id, auth_subject, event_type, payload_json, status, retry_count, updated_at)
      VALUES (?, ?, ?, ?, ?, 'pending', 0, CURRENT_TIMESTAMP)`
   )
-    .bind(crypto.randomUUID(), sessionId, authSubject, eventType, JSON.stringify(payload))
+    .bind(id, sessionId, authSubject, eventType, JSON.stringify(payload))
     .run();
+  return id;
 }
 
-async function flushSyncOutbox(env: Env, sessionId: string, authSubject: string, cookieHeader: string): Promise<void> {
+async function flushSyncOutbox(env: Env, sessionId: string, authSubject: string, cookieHeader: string, ids: string[]): Promise<void> {
   const { results } = await env.DB.prepare(
     `SELECT id, event_type, payload_json, retry_count
      FROM sync_outbox
      WHERE session_id = ? AND auth_subject = ? AND status = 'pending'
+       AND id IN (${ids.map(() => "?").join(",")})
      ORDER BY created_at ASC
      LIMIT 30`
   )
-    .bind(sessionId, authSubject)
+    .bind(sessionId, authSubject, ...ids)
     .all<Record<string, unknown>>();
   for (const row of results || []) {
     try {
@@ -3121,79 +3073,6 @@ function reviewKindMatches(kind: Kind | undefined, questionType: QuestionType): 
 
 function buildReviewTargetKey(termId: string, senseKey: string, questionType: QuestionType): string {
   return `${termId}::${senseKey}::${questionType}`;
-}
-
-async function ensureAnonSession(request: Request, env: Env): Promise<SessionState> {
-  const cookies = parseCookies(request.headers.get("Cookie") || "");
-  const host = new URL(request.url).hostname;
-  const token = cookies[SESSION_COOKIE];
-  const payload = token ? await verifyToken(env, request, token) : null;
-  if (payload && payload.type === "session" && typeof payload.sid === "string" && typeof payload.alias === "string") {
-    await env.DB.prepare(
-      `INSERT INTO anon_sessions (id, alias, display_name, created_at, last_seen_at)
-       VALUES (?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
-       ON CONFLICT(id) DO UPDATE SET alias = excluded.alias, last_seen_at = CURRENT_TIMESTAMP`
-    )
-      .bind(payload.sid, payload.alias, payload.alias)
-      .run();
-    return {
-      id: payload.sid,
-      alias: payload.alias,
-      displayName: payload.alias,
-      token,
-      isNew: false,
-    };
-  }
-
-  const id = crypto.randomUUID();
-  const alias = buildAlias(id);
-  const newToken = await signToken(env, request, {
-    type: "session",
-    sid: id,
-    alias,
-    host,
-    exp: Math.floor(Date.now() / 1000) + 180 * 24 * 60 * 60,
-  });
-  await env.DB.prepare(
-    `INSERT INTO anon_sessions (id, alias, display_name, created_at, last_seen_at)
-     VALUES (?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`
-  )
-    .bind(id, alias, alias)
-    .run();
-  return {
-    id,
-    alias,
-    displayName: alias,
-    token: newToken,
-    isNew: true,
-  };
-}
-
-function buildAlias(seed: string): string {
-  const left = ["青砚", "寒灯", "竹简", "云阶", "澄怀", "墨溪", "松风", "兰舟"];
-  const right = ["行者", "应考生", "读书人", "挑灯客", "追义者", "临卷人", "破阵师", "守拙生"];
-  return `${left[stableNumber(seed, left.length)]}${right[stableNumber(`${seed}:r`, right.length)]}`;
-}
-
-function buildSessionCookie(env: Env, request: Request, token: string): string {
-  const hostname = new URL(request.url).hostname.toLowerCase();
-  const hostHeader = (request.headers.get("Host") || "").split(":")[0].toLowerCase();
-  const effectiveHost = hostHeader || hostname;
-  const isLocalHost =
-    env.LOCAL_DEV === "1" || effectiveHost === "127.0.0.1" || effectiveHost === "localhost";
-  const segments = [
-    `${SESSION_COOKIE}=${token}`,
-    "Path=/",
-    "HttpOnly",
-    `Max-Age=${180 * 24 * 60 * 60}`,
-  ];
-  if (isLocalHost) {
-    segments.splice(3, 0, "SameSite=Lax");
-  } else {
-    segments.splice(3, 0, "Secure", "SameSite=None");
-    segments.splice(2, 0, `Domain=.${env.PRIMARY_HOST.split(".").slice(-2).join(".")}`);
-  }
-  return segments.join("; ");
 }
 
 async function signToken(env: Env, request: Request, payload: Record<string, unknown>): Promise<string> {
@@ -3362,18 +3241,6 @@ function canonicalKind(value: unknown): Kind {
 
 function cleanString(value: unknown, maxLength: number): string {
   return String(value || "").trim().slice(0, maxLength);
-}
-
-function parseCookies(cookieHeader: string): Record<string, string> {
-  const cookies: Record<string, string> = {};
-  cookieHeader.split(";").forEach((part) => {
-    const index = part.indexOf("=");
-    if (index <= 0) return;
-    const key = part.slice(0, index).trim();
-    const value = part.slice(index + 1).trim();
-    if (key) cookies[key] = value;
-  });
-  return cookies;
 }
 
 function safeParseObject(input: unknown): Record<string, unknown> {

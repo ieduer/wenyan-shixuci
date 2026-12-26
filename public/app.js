@@ -74,7 +74,7 @@ els.themeSelect?.addEventListener("change", (event) => {
 applyTheme(state.theme);
 applyInitialViewMode();
 
-const returnKey = "wy-last-return-v1";
+let guestIndex = Math.floor(Math.random() * 10000);
 const returnOnly = new URLSearchParams(location.search).get("return") === "1";
 let activeView = "";
 let invalid = false;
@@ -166,37 +166,90 @@ document.addEventListener("visibilitychange", () => {
   void checkVisibleView();
 });
 
-async function readLastAnswer() {
-  const unavailable = "無法確認本次登入的作答。請在原頁籤保持同一次登入，於提交後十分鐘內查看。";
+function draftKey(owner, id) {
+  return owner && id ? "wy:draft:v2:" + owner + ":" + id : "";
+}
+
+function readDraft(owner, id) {
+  const key = draftKey(owner, id);
   try {
-    const receipt = sessionStorage.getItem(returnKey);
-    if (!receipt) return showNotice(unavailable);
-    const response = await fetch("/api/challenge/return", {
-      headers: { "X-WY-Return": receipt }, credentials: "include", cache: "no-store",
-    });
-    if (invalid) return;
-    if (!response.ok) return showNotice(unavailable);
-    const row = await response.json();
-    const verified = await verifyForDisplay(row.view);
-    if (invalid || verified !== visibilitySeq || pageHidden || document.hidden) return invalidateView();
-    activeView = row.view;
-    const options = row.prompt.options.map(option =>
-      `<p>${escapeHtml(option.label)}　${renderOptionInlineText(row.prompt, option, termHeadword(row.prompt.termId))}</p>`
-    ).join("");
-    const shell = document.querySelector(".shell");
-    shell.innerHTML = `<article class="question-card return-card">
-      <a href="/">返回練習</a><h2 class="question-stem">${escapeHtml(row.prompt.stem)}</h2>
-      <p>${escapeHtml(row.prompt.passage || row.prompt.sentence || "")}</p>${options}
-      <section class="analysis-card ${row.correct ? "good" : "bad"}">
-        <strong>原答 ${escapeHtml(row.submitted.label)}（${row.correct ? "答對" : "答錯"}） · 當時正解 ${escapeHtml(row.answer.label)}</strong>
-        <p>${escapeHtml(row.explanation || "無法核對當時解析，僅顯示原判。")}</p>
-      </section></article>`;
+    return key ? JSON.parse(localStorage.getItem(key) || "null") : null;
   } catch {
-    if (!invalid) showNotice(unavailable);
+    return null;
   }
 }
 
-(returnOnly ? readLastAnswer() : boot()).catch((error) => {
+function selectOption(label) {
+  const item = state.currentItem;
+  if (!item || invalid || state.answered || state.submitting) return;
+  item.choice = label;
+  const key = draftKey(state.bootstrap?.player?.ownerId, item.id);
+  if (key) {
+    try {
+      item.draft = { label, revision: crypto.randomUUID() };
+      localStorage.setItem(key, JSON.stringify(item.draft));
+      item.storageError = false;
+    } catch {
+      item.storageError = true;
+    }
+  }
+  renderQuestion();
+}
+
+function restoreChoice(item) {
+  if (!item) return;
+  const draft = readDraft(state.bootstrap?.player?.ownerId, item.id);
+  if (draft && item.prompt.options.some(option => (option.label || option.key) === draft.label)) {
+    item.choice = draft.label;
+    item.draft = draft;
+  }
+}
+
+function historyCard(row) {
+  const options = row.prompt.options.map(option =>
+    `<p>${escapeHtml(option.label || option.key)}　${renderOptionInlineText(row.prompt, option, termHeadword(row.prompt.termId))}</p>`
+  ).join("");
+  const analyses = (row.feedback?.option_analyses || []).map(option =>
+    `<p>${escapeHtml(option.label)}　${escapeHtml(option.analysis)}</p>`
+  ).join("");
+  return `<article class="question-card return-card">
+    <small>${escapeHtml(row.at)} UTC · ${escapeHtml(row.prompt.articleTitle || row.prompt.sourceTitle || "練習")}</small>
+    <h2 class="question-stem">${escapeHtml(row.prompt.stem)}</h2>
+    <p>${escapeHtml(row.prompt.passage || row.prompt.sentence || "")}</p>${options}
+    <section class="analysis-card ${row.correct ? "good" : "bad"}">
+      <strong>原答 ${escapeHtml(row.submitted.label || row.submitted.keys?.join("、"))}（${row.correct ? "答對" : "答錯"}，${escapeHtml(String(row.score))} 分） · 當時正解 ${escapeHtml(row.answer.label || row.answer.keys?.join("、"))}</strong>
+      <p>${escapeHtml(row.feedback?.explanation || "無法核對當時解析，僅顯示原判。")}</p>${analyses}
+    </section></article>`;
+}
+
+async function readLastAnswer() {
+  const before = new URLSearchParams(location.search).get("before");
+  try {
+    const response = await fetch("/api/challenge/return" + (before ? "?before=" + encodeURIComponent(before) : ""), {
+      credentials: "include", cache: "no-store",
+    });
+    if (invalid) return;
+    if (!response.ok) return showNotice("請登入本人帳戶後再核對作答紀錄。");
+    const { view, ownerId, pending, rows, progress, before: next } = await response.json();
+    const verified = await verifyForDisplay(view);
+    if (invalid || verified !== visibilitySeq || pageHidden || document.hidden) return invalidateView();
+    activeView = view;
+    const drafts = pending.filter(id => readDraft(ownerId, id)).map((id, index) =>
+      `<a href="/?draft=${encodeURIComponent(id)}">繼續本機草稿 ${index + 1}（已選 ${escapeHtml(readDraft(ownerId, id)?.label)}，尚未提交）</a>`
+    ).join("");
+    document.querySelector(".shell").innerHTML = `<section class="question-card return-card">
+      <nav><a href="/">返回練習</a>${before ? ' · <a href="/?return=1">最新紀錄</a>' : ""}</nav>
+      <h1>作答紀錄與進度</h1>
+      <p>已答 ${Number(progress.answered)} 題 · 答對 ${Number(progress.correct)} 題 · 共 ${Number(progress.runs)} 輪</p>
+      <p>僅顯示已核實屬於本人的作答。舊紀錄保留原樣，未確認歸屬的不會列出。</p>${drafts}
+      </section>${rows.map(historyCard).join("")}
+      ${next ? `<a class="return-card" href="/?return=1&before=${encodeURIComponent(next)}">更早的作答</a>` : ""}`;
+  } catch {
+    invalidateView();
+  }
+}
+
+boot().catch((error) => {
   if (invalid) return;
   console.error(error);
   renderError(error.message || String(error));
@@ -211,9 +264,26 @@ async function boot() {
       mobileInsetSide: 12,
     });
   }
+  if (returnOnly) return readLastAnswer();
   initFeedbackModal();
   await refreshBootstrap();
   if (invalid) return;
+  const draftId = new URLSearchParams(location.search).get("draft");
+  if (draftId && readDraft(state.bootstrap.player.ownerId, draftId)) {
+    const seq = state.challengeRequestSeq;
+    const { item, run } = await api("/api/challenge/draft?id=" + encodeURIComponent(draftId));
+    if (invalid || seq !== state.challengeRequestSeq || item.id !== draftId) return;
+    state.kind = run.kind;
+    state.mode = run.mode;
+    state.articleId = run.targetKey;
+    state.activeArticle = currentArticle(run.targetKey);
+    state.run = run;
+    state.player = currentPlayerState();
+    state.currentItem = item;
+    restoreChoice(item);
+    renderShell();
+    return;
+  }
   const requested = initialRoute();
   if (requested.articleId) {
     await startChallenge(MIXED_KIND, requested.articleId, "ladder", "", { focus: "question", scroll: false });
@@ -339,12 +409,14 @@ async function loadNextQuestion(requestSeq = state.challengeRequestSeq, viewOpti
   if (!state.run?.id && state.sourceRunId) {
     search.set("sourceRunId", state.sourceRunId);
   }
+  if (activeView === "public") search.set("index", String(guestIndex++));
   const payload = await api(`/api/challenge/next?${search.toString()}`);
   if (requestSeq !== state.challengeRequestSeq) return;
   if (requestedKind === MIXED_KIND && requestedArticleId !== state.articleId) return;
   state.run = payload.run || null;
   state.mode = payload.run?.mode || state.mode || "ladder";
   state.currentItem = payload.item || null;
+  restoreChoice(state.currentItem);
   state.answered = false;
   state.submitting = false;
   state.answerReveal = null;
@@ -379,10 +451,10 @@ function renderStatus() {
   const answeredCount = Number(state.run?.answeredCount || state.roundMarks.length || 0);
   const targetCount = Number(state.run?.targetCount || state.roundComplete?.targetCount || ROUND_SIZE);
   const correctCount = Number(state.run?.correctCount || countTrue(state.roundMarks) || 0);
-  els.roundFraction.textContent = `${answeredCount} / ${targetCount}`;
-  els.roundGoal.textContent = `${correctCount} / ${targetCount}`;
+  els.roundFraction.textContent = activeView === "public" ? String(answeredCount) : `${answeredCount} / ${targetCount}`;
+  els.roundGoal.textContent = activeView === "public" ? String(correctCount) : `${correctCount} / ${targetCount}`;
   els.rankBadge.dataset.kind = state.kind || player?.kind || "";
-  const summary = buildAccountSummary(player);
+  const summary = activeView === "public" ? "訪客練習僅留在當頁，不保存紀錄、積分或報告。" : buildAccountSummary(player);
   if (els.accountSummary) {
     els.accountSummary.textContent = summary;
     els.accountSummary.hidden = !summary;
@@ -525,7 +597,7 @@ function renderQuestion() {
     const visual = optionState(prompt, option, key);
     const classes = [
       "option-card",
-      visual.selected ? "selected" : "",
+      visual.selected || (!state.answered && state.currentItem.choice === key) ? "selected" : "",
       visual.correct ? "correct" : "",
       visual.incorrect ? "incorrect" : "",
       visual.dimmed ? "dimmed" : "",
@@ -534,7 +606,7 @@ function renderQuestion() {
       .join(" ");
 
     parts.push(`
-      <button class="${classes}" type="button" data-option="${escapeAttr(key)}" title="${escapeAttr(optionTooltip(prompt, option, headword))}" ${state.answered ? "disabled" : ""}>
+      <button class="${classes}" type="button" data-option="${escapeAttr(key)}" title="${escapeAttr(optionTooltip(prompt, option, headword))}" aria-pressed="${state.answered ? visual.selected : state.currentItem.choice === key}" ${state.answered || state.submitting ? "disabled" : ""}>
         <div class="option-line">
           <span class="option-tag">${escapeHtml(key)}</span>
           <span class="option-line-text">${renderOptionInlineText(prompt, option, headword)}</span>
@@ -544,6 +616,13 @@ function renderQuestion() {
   });
   parts.push(`</div>`);
 
+  if (!state.answered) {
+    const { choice, storageError } = state.currentItem;
+    parts.push(`<div class="analysis-actions">
+      <span role="status">${storageError ? "無法保存到本機，離開將丟失選擇" : choice ? "已選 " + escapeHtml(choice) + "，尚未提交" : "選擇後請提交"}</span>
+      <button id="submit-answer" class="next-round-btn" type="button" ${!choice || state.submitting ? "disabled" : ""}>${state.submitting ? "提交中" : "提交答案"}</button>
+    </div>`);
+  }
   if (state.answered && state.answerCard) {
     parts.push(renderAnalysisCard());
   }
@@ -555,8 +634,9 @@ function renderQuestion() {
   parts.push(`</article>`);
   els.questionRoot.innerHTML = parts.join("");
   els.questionRoot.querySelectorAll("[data-option]").forEach((button) => {
-    button.addEventListener("click", () => submitAnswer(button.dataset.option || ""));
+    button.addEventListener("click", () => selectOption(button.dataset.option || ""));
   });
+  els.questionRoot.querySelector("#submit-answer")?.addEventListener("click", () => submitAnswer(state.currentItem.choice));
   els.questionRoot.querySelector("#continue-btn")?.addEventListener("click", () => {
     const seq = ++state.challengeRequestSeq;
     void loadNextQuestion(seq, { focus: "question" }).catch(error => {
@@ -614,7 +694,7 @@ function renderAnalysisCard() {
       }
       ${
         `<div class="analysis-actions">
-          <button id="feedback-btn" class="ghost-btn" type="button">問題反饋</button>
+          ${activeView === "public" ? "" : '<button id="feedback-btn" class="ghost-btn" type="button">問題反饋</button>'}
           ${!state.roundComplete ? `<button id="continue-btn" class="next-round-btn" type="button">下一題</button>` : ""}
         </div>`
       }
@@ -667,7 +747,7 @@ function renderRoundCompletion() {
 
 function renderRoundTrack() {
   const targetCount = Number(state.run?.targetCount || state.roundComplete?.targetCount || ROUND_SIZE);
-  const marks = state.roundMarks.slice(0, targetCount);
+  const marks = state.roundMarks.slice(-targetCount);
   const currentIndex = state.currentItem?.prompt && !state.roundComplete ? Math.min(marks.length, targetCount - 1) : -1;
   const hasQuestion = Boolean(state.currentItem?.prompt || state.roundComplete);
   const hasAnswer = Boolean(state.answered || state.answerCard || state.roundComplete);
@@ -729,12 +809,13 @@ function optionState(prompt, option, key) {
 }
 
 async function submitAnswer(label) {
-  if (!state.currentItem?.answerToken || state.submitting || state.answered) return;
+  if (!label || invalid || !state.currentItem?.answerToken || state.submitting || state.answered) return;
   const seq = state.challengeRequestSeq;
   const item = state.currentItem;
   const current = () => !invalid && seq === state.challengeRequestSeq && state.currentItem === item;
   try {
     state.submitting = true;
+    renderQuestion();
     const payload = await api("/api/challenge/answer", {
       method: "POST",
       body: JSON.stringify({
@@ -743,21 +824,10 @@ async function submitAnswer(label) {
       }),
     });
     if (!current()) return;
-    if (payload?.result && !payload.alreadyAnswered) {
-      try {
-        sessionStorage.removeItem(returnKey);
-        if (payload.returnReceipt) sessionStorage.setItem(returnKey, payload.returnReceipt);
-      } catch { /* Keep immediate feedback when browser storage is unavailable. */ }
-    }
-    if (payload?.staleItem) {
-      state.currentItem = null;
-      state.answered = false;
-      state.submitting = false;
-      state.answerReveal = null;
-      state.answerCard = null;
-      renderShell();
-      await loadNextQuestion(undefined, { focus: "question" });
-      return;
+    if (!payload?.result || payload.itemId !== item.id) throw new Error("請先核對作答紀錄，勿重送");
+    const owner = state.bootstrap?.player?.ownerId;
+    if (item.draft && item.draft.revision === readDraft(owner, item.id)?.revision) {
+      try { localStorage.removeItem(draftKey(owner, item.id)); } catch { /* Only pending drafts are restored. */ }
     }
     const correct = Boolean(payload?.result?.correct);
     state.run = payload.run || state.run;
@@ -779,7 +849,7 @@ async function submitAnswer(label) {
       return;
     }
   } catch (error) {
-    if (current()) renderError(error.message || String(error));
+    if (current()) renderError("請先核對作答紀錄，勿重送。" + error.message);
   } finally {
     if (current()) state.submitting = false;
   }
@@ -1288,7 +1358,7 @@ async function api(url, init = {}) {
   if (!(init.body instanceof FormData) && !headers.has("Content-Type")) {
     headers.set("Content-Type", "application/json");
   }
-  headers.set("X-WY-Device-Id", getAuditDeviceId());
+  if (init.method === "POST" && activeView !== "public") headers.set("X-WY-Device-Id", getAuditDeviceId());
   const response = await fetch(url, {
     ...init,
     cache: "no-store",

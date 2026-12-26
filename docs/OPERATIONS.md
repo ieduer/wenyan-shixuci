@@ -1,5 +1,16 @@
 # 文言 · 诗学辞 operations
 
+## 2026-12-26 13:19 UTC · T-EVO27-20261225 local candidate
+
+The active release is still the November bank fix. The proposed Worker uses the existing authenticated UC learning-operations context (schema bdfz-learning-operation-v1). Only a verified immutable scope can produce a WY owner in the wy2 namespace. Display names, slugs, devices and prior sessions never confer ownership. Keep existing rows and scores intact. Do not run migrations, regrade attempts or resend queued events. UC and the inactive grading contract are unchanged.
+
+- Open /?return=1 or /index.html?return=1 to read the signed-in owner's history. The browser verifies the current session again before displaying results. Readback uses only GET and creates no activity, session, question, grade or sync. The two entries paginate by answer time and item id. The feedback snapshot lives with the submitted answer. Never substitute current feedback for an absent snapshot.
+- An explicit submission follows selection. A browser draft stores only the choice and revision under the owner and pending item. It needs the same browser storage and an active pending item. The resume action reads a fresh token without starting another question. If delivery is uncertain, check history before acting. Guest practice and feedback after submission stay on the page. Guest learning history, scores, reports and private drafts are unavailable.
+- Local verification uses Node 24, the November runtime procedure below, tests/bank-fixes.test.mjs with BASELINE_RUNTIME_DIR, tests/visibility.test.mjs, tests/wy-view.test.mjs, TypeScript, dry build and synthetic 390/1200 scenarios. The synthetic UC and in-memory SQLite checks cannot establish production behavior.
+- Require independent review and the registered managed release transaction before publication. Recheck the accepted deployment and bindings. Roll back this candidate through the transaction to 39b3fb8c-206a-4c7c-99f5-886c2a827616 while retaining forward data. The older application cannot retrieve wy2 history. Keep Status and RSS pending until actual acceptance.
+
+## Earlier operating notes
+
 Last normalized: 2026-08-14 PDT
 Owner: suen
 Lifecycle: active
@@ -215,3 +226,12 @@ update `PROJECT_STATE.md` in the same task.
 Every AI closeout must record changed files, generated artifacts, tests, live
 version/deployment, rollback, dirty-tree state, unresolved follow-ups, and the
 manual/state updates in `reports/agent_action_log.jsonl`. Chat is not a durable handoff.
+
+## 2026-11-04 accepted baseline and question-bank fixes
+
+- Release authority: `platform/release-authority.json` project `wy-bdfz-net` is `accepted` (managed_manual). Baseline adopted from live 7447c0b9 = commit `4b86c2c` (`refs/heads/claude/wy-live-baseline-20260707`, rebuilds the live bundle byte-for-byte). Current accepted: `71053cc` (`refs/heads/claude/wy-bank-fix-20261104`), version `39b3fb8c`, deployment `4eab69a2`; rollback version `7447c0b9`.
+- Source of the live bank: the v3 pipeline (`scripts/v3/build_v3.py`) output, 1,858 answer keys. `main` (`b1337f5`) still holds the older 1,244-key catalog — never deploy from it.
+- Runtime JSON is gitignored. To reproduce the release artifact: copy the accepted runtime into `data/runtime/`, `public/runtime/`, `data/runtime_private/answer_keys.json`, then `npm run apply:fixes` (idempotent; consistency gate) and `node --test tests/bank-fixes.test.mjs`.
+- `scripts/v3/apply_bank_fixes.py` applies `data/manual/v3/bank_fixes_*.json` plus rules (dictionary entries only for the target word, OCR character repairs, stray leading quotes) to exam_questions, textbook_article_bank and the answer keys; `scripts/build_runtime_data.py` runs it after build_v3.
+- Release driver and evidence: `/Users/ylsuen/CF/_meta/reports/operations/bank-fix-wy-20261104/release/` (phases adopt/prepare/baseline/upload/verify/register/promote/production/realpath/accept/rollback). Report: `../REPORT.md` there.
+- Graded answers use the answer snapshot stored in D1 when an item is served, so changing a key never re-grades history.

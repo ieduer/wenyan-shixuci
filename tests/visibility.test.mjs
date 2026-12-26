@@ -32,8 +32,8 @@ for (const review of [true, false]) {
           return Response.json({ view: calls.length === 2 ? "A" : who });
         }
         return Response.json({
-          view: "A", prompt: { stem: "private-A", options: [] },
-          answer: { label: "B" }, submitted: { label: "A" },
+          view: "A", pending: [], progress: {}, rows: [{ prompt: { stem: "private-A", options: [] },
+          answer: { label: "B" }, submitted: { label: "A" } }],
         });
       };
       const ctx = vm.createContext({ window, document, location, fetch, Headers, FormData,
@@ -92,7 +92,7 @@ test("obsolete leaderboard identity cannot start a challenge after switching", a
     function revealInteractionTarget() {}
     function getAuditDeviceId() {}
     function renderError(message) { throw Error(message); }
-    ${["startChallenge", "loadLeaderboard", "loadNextQuestion", "api", "verifyView", "verifyForDisplay"].map(fn).join("\n")}
+    ${["startChallenge", "loadLeaderboard", "loadNextQuestion", "restoreChoice", "api", "verifyView", "verifyForDisplay"].map(fn).join("\n")}
     startChallenge
   `, ctx);
   const first = start("textbook_word", "old");

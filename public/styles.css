@@ -1528,3 +1528,28 @@ body.modal-open {
   margin: 0;
   line-height: 1.8;
 }
+
+.shell:has(> .return-card) {
+  height: auto;
+  gap: 1rem;
+  padding-bottom: 6rem;
+}
+
+.shell > .return-card {
+  display: grid;
+  gap: 0.65rem;
+  min-width: 0;
+}
+
+.return-card h1, .return-card h2 {
+  margin: 0;
+}
+
+.return-card small {
+  color: var(--muted);
+}
+
+#submit-answer:disabled {
+  opacity: 0.6;
+  cursor: default;
+}

@@ -1,107 +1,88 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
-import { stripTypeScriptTypes } from "node:module";
-import { DatabaseSync } from "node:sqlite";
-import vm from "node:vm";
 import { test } from "node:test";
+import { fixture } from "./wy-fixture.mjs";
 
-test("original submission receipt reads only that answered row in the same UC session", async () => {
-  const source = readFileSync(new URL("../src/index.ts", import.meta.url), "utf8");
-  const db = new DatabaseSync(":memory:");
-  db.exec(readFileSync(new URL("../migrations/0001_init.sql", import.meta.url), "utf8"));
-  db.exec(`INSERT INTO anon_sessions(id,alias) VALUES ('auth:a','a');
-    INSERT INTO challenge_runs(id,session_id,kind,mode) VALUES ('r','auth:a','content_word','ladder');
-    INSERT INTO challenge_items(id,run_id,session_id,question_type,kind,term_id,sense_key,prompt_json,answer_json)
-    VALUES ('i','r','auth:a','content_gloss','content_word','term','sense',
-      '{"challengeId":"q","questionType":"content_gloss","responseMode":"single_select","termIds":[],"options":[]}',
-      '{"label":"B"}')`);
-  let readOnly = false;
-  let user = "a";
-  const keys = { q: { explanation: "original", correct_label: "B" } };
-  const env = {
-    SIGNING_SECRET: crypto.randomUUID(),
-    USER_CENTER_SESSION_ENDPOINT: "https://invalid.test/session",
-    DB: { prepare(sql) {
-      if (readOnly) assert.match(sql, /^SELECT prompt_json, answer_json, submitted_answer_json, correct\s+FROM challenge_items/);
-      return { bind: (...args) => ({
-        first: () => db.prepare(sql).get(...args),
-        run: () => db.prepare(sql).run(...args),
-      }) };
-    } },
+test("scoped recovery, immutable feedback, pending draft, guest and account isolation", async () => {
+  const { db, account, runtime, request } = fixture();
+  const changes = () => db.prepare("SELECT total_changes() n").get().n;
+  const get = async (path, view, body, track) => {
+    const r = await request("/api/" + path, view, body && JSON.stringify(body), track);
+    assert.equal(r.headers.get("set-cookie"), null);
+    const data = await r.json();
+    assert.equal(r.status, 200, JSON.stringify(data));
+    return data;
   };
-  const sandbox = {
-    crypto, TextEncoder, TextDecoder, Response, URL, btoa, atob, console,
-    answerKeysData: keys,
-    fetch: async (url, init) => {
-      assert.equal(url, env.USER_CENTER_SESSION_ENDPOINT);
-      assert.equal(init.method, "GET");
-      return user ? Response.json({ authenticated: true, user: { slug: user } }) : new Response(null, { status: 503 });
-    },
-  };
-  const code = stripTypeScriptTypes(source.replace(/^import .*;$/m, "").replace("export default {", "const worker = {"));
-  const { worker, signToken } = vm.runInNewContext(code + `
-    loadRuntime = () => ({answerKeys:answerKeysData});
-    ensureAnonSession = () => ({id:"guest"});
-    enforceRateLimit = () => true;
-    getRun = () => null;
-    resolveRelevantTermIds = () => [];
-    countPendingReview = () => 0;
-    flushSyncOutbox = updateRunAfterAnswer = updateMasteryRows = updateReviewQueue = () => {};
-    ({worker, signToken})`, sandbox);
-  let session = "first";
-  function req(path, headers = {}, body) {
-    return new Request("https://invalid.test/api/" + path, {
-      headers: { Cookie: "bdfz_uc_session=" + session, ...headers },
-      method: body ? "POST" : "GET", body: body && JSON.stringify(body),
-    });
+  await request("/?return=1");
+  await request("/index.html?return=1");
+  await request("/?draft=fixture");
+  const baseline = changes();
+  const { view, player } = await get("bootstrap");
+  assert.match(player.ownerId, /^wy2:[0-9a-f]{64}$/);
+  assert.equal((await get("challenge/return")).rows.length, 0);
+  assert.equal(changes(), baseline);
+  const next = "challenge/next?kind=gaokao_mix";
+  const { item } = await get(next, view);
+  const draft = "challenge/draft?id=" + item.id;
+  const before = changes();
+  account.session = "second";
+  account.slug = "renamed";
+  const second = (await get("identity")).view;
+  assert.notEqual(second, view);
+  assert.equal((await request("/api/" + next, view)).status, 409);
+  const resumed = await get(draft, second);
+  assert.equal(resumed.item.id, item.id);
+  assert.doesNotMatch(JSON.stringify(resumed), /原解析|correct_label/);
+  assert.deepEqual((await get("challenge/return")).pending, [item.id]);
+  assert.equal(changes(), before);
+  const post = { answerToken:resumed.item.answerToken, answer:{label:"A"} };
+  const result = await get("challenge/answer", second, post);
+  assert.equal(result.result.scoreDelta, -4);
+  assert.equal(result.itemId, item.id);
+  runtime.answerKeys.q.explanation = "新版";
+  const repeated = await get("challenge/answer", second, post);
+  assert.equal(repeated.alreadyAnswered, true);
+  assert.match(repeated.result.answerKey.explanation, /原解析/);
+  assert.equal(db.prepare("SELECT answered_count n FROM challenge_runs WHERE id != 'old'").get().n, 1);
+  assert.equal((await request("/api/" + draft, second)).status, 404);
+  db.prepare("UPDATE challenge_runs SET status='finished' WHERE id=?").run(resumed.run.id);
+  const again = await get(next, second);
+  assert.notEqual(again.item.id, item.id);
+  assert.equal(again.item.prompt.challengeId, item.prompt.challengeId);
+  const another = await get("challenge/answer", second, { ...post, answerToken:again.item.answerToken });
+  assert.equal(another.result.scoreDelta, -4);
+  assert.equal(another.result.answerKey.explanation, "新版");
+  const clone = db.prepare(`INSERT INTO challenge_items
+    (id,run_id,session_id,question_type,kind,term_id,sense_key,prompt_json,answer_json,submitted_answer_json,correct,score,answered_at)
+    SELECT ?,run_id,session_id,question_type,kind,term_id,sense_key,prompt_json,answer_json,submitted_answer_json,0,0,answered_at
+    FROM challenge_items WHERE id = ?`);
+  for (let i = 0; i < 21; i++) clone.run("test" + i, item.id);
+  const frozen = changes();
+  const history = await get("challenge/return");
+  const tail = await get("challenge/return?before=" + encodeURIComponent(history.before));
+  const rows = history.rows.concat(tail.rows);
+  assert.equal(new Set(rows.map(row => row.id)).size, 23);
+  assert.equal(rows.filter(row => row.score === 0).length, 21);
+  assert.equal(rows.filter(row => row.feedback.explanation.includes("原解析")).length, 22);
+  assert.equal(rows.find(row => row.id === again.item.id).feedback.explanation, "新版");
+  assert.deepEqual(history.progress, {answered:23, runs:2, correct:0});
+  account.scope = "b".repeat(64);
+  assert.deepEqual((await get("challenge/return")).rows, []);
+  assert.equal((await request("/api/challenge/answer", second, JSON.stringify(post))).status, 409);
+  account.scope = "";
+  assert.equal((await request("/api/bootstrap")).status, 401);
+  account.scope = "malformed";
+  assert.equal((await request("/api/challenge/return")).status, 401);
+  account.session = "";
+  assert.equal((await request("/api/challenge/return")).status, 401);
+  assert.equal((await get("bootstrap")).view, "public");
+  for (const path of [next, "challenge/next?kind=textbook_word&articleId=x"]) {
+    const guest = await get(path, "public", null, true);
+    const answer = await get("challenge/answer", "public", { ...post, answerToken:guest.item.answerToken }, true);
+    assert.equal(answer.result.answerKey.correct_label, "B");
   }
-  let events = 0;
-  const read = r => worker.fetch(r, env, { waitUntil() { events++; } });
-  env.ASSETS = { fetch: () => new Response("fixture") };
-  await read(new Request("https://invalid.test/?return=1"));
-  await read(new Request("https://invalid.test/index.html?return=1"));
-  assert.equal(events, 0);
-  const { view } = await (await read(req("identity"))).json();
-  assert.ok(view);
-  const token = await signToken(env, req("identity"), { type: "answer", sid: "auth:a", iid: "i", rid: "r" });
-  const submit = () => worker.fetch(req("challenge/answer", { "X-WY-View": view },
-    { answerToken: token, answer: { label: "A" } }), env);
-  session = "different";
-  assert.equal((await submit()).status, 409);
-  assert.equal(db.prepare("SELECT answered_at FROM challenge_items").get().answered_at, null);
-  session = "first";
-  const { returnReceipt } = await (await submit()).json();
-  assert.ok(returnReceipt);
-  const original = db.prepare("SELECT * FROM challenge_items").get();
-  const count = () => db.prepare("SELECT total_changes() AS n").get().n;
-  const before = count();
-  readOnly = true;
-  const reopen = (receipt = returnReceipt) => read(req("challenge/return", { "X-WY-Return": receipt }));
-  const result = await reopen();
-  assert.match(result.headers.get("cache-control"), /no-store/);
-  const body = await result.json();
-  assert.equal(body.submitted.label, "A");
-  assert.equal(body.answer.label, "B");
-  assert.equal(body.correct, false);
-  assert.equal(body.explanation, "original");
-  keys.q.explanation = "new";
-  assert.equal((await (await reopen()).json()).explanation, null);
-  session = "second";
-  assert.equal((await reopen()).status, 403);
-  session = "first";
-  for (user of ["b", null]) assert.equal((await reopen()).status, 403);
-  user = "a";
-  assert.equal((await reopen(token)).status, 403);
-  assert.equal((await reopen("invalid")).status, 403);
-  const claims = JSON.parse(Buffer.from(returnReceipt.split(".")[0], "base64url"));
-  const expired = await signToken(env, req("identity"), { ...claims, exp: 1 });
-  assert.equal((await reopen(expired)).status, 403);
-  assert.equal(count(), before);
-  assert.deepEqual(db.prepare("SELECT * FROM challenge_items").get(), original);
-  db.exec("UPDATE challenge_items SET correct=1");
-  assert.equal((await reopen()).status, 403);
-  db.exec("UPDATE challenge_items SET correct=0, answered_at=NULL");
-  assert.equal((await reopen()).status, 403);
-  assert.equal(events, 0);
+  assert.equal(changes(), frozen);
+  assert.equal(account.events, 0);
+  assert.equal(db.prepare("SELECT status FROM sync_outbox WHERE id='old'").get().status, "pending");
+  assert.equal(db.prepare("SELECT session_id FROM challenge_items WHERE id='legacy'").get().session_id, "auth:a");
   db.close();
 });
