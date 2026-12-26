@@ -108,13 +108,14 @@ function showNotice(message) {
 }
 
 async function verifyView(expected) {
-  // Reject a reopened tab while UC still sees the session being logged out.
-  if (expected && expected !== "public" &&
-      globalThis.window?.localStorage?.getItem("wy:logout:v2") === expected.slice(0, 16)) {
+  const marker = globalThis.window?.localStorage?.getItem("wy:logout:v2");
+  if (expected !== "public" && (marker?.startsWith("pending:") || marker === expected?.slice(0, 16))) {
     throw new Error("Session changed");
   }
   const response = await fetch("/api/identity", { credentials: "include", cache: "no-store" });
-  if (!expected || !response.ok || (await response.json()).view !== expected) throw new Error("Session changed");
+  if (!expected || !response.ok || (await response.json()).view !== expected ||
+      globalThis.window?.localStorage?.getItem("wy:logout:v2") !== marker) throw new Error("Session changed");
+  if (expected === "public" && marker?.startsWith("pending:")) localStorage.removeItem("wy:logout:v2");
 }
 
 // A result checked before a tab switch cannot authorize the first paint.
@@ -156,12 +157,33 @@ async function checkVisibleView() {
 
 // UC emits before logout. Hide other WY tabs even while the request is in flight.
 const logoutSignal = "wy:logout:v2";
+// If logout precedes the first verified view, there is no safe old marker to compare.
+// The widget changes to guest even on failure, so require a fresh Worker confirmation.
+function watchLogout(marker) {
+  const panel = window.BdfzIdentity?.ensureWidget?.()?.panel;
+  if (!panel) return;
+  const observer = new MutationObserver(() => {
+    if (!panel.querySelector(".bdfz-guest")) return;
+    observer.disconnect();
+    clearTimeout(deadline);
+    if (localStorage.getItem(logoutSignal) === marker) void verifyView("public").catch(() => {});
+  });
+  const deadline = setTimeout(() => observer.disconnect(), 30000);
+  observer.observe(panel, { childList: true, subtree: true });
+}
+
 for (const target of [window, document]) target.addEventListener("bdfz:session-invalidated", () => {
-  try { localStorage.setItem(logoutSignal, activeView.slice(0, 16) || crypto.randomUUID()); } catch { /* Focus still revalidates. */ }
+  if (invalid) return;
+  try {
+    const known = activeView && activeView !== "public";
+    const marker = known ? activeView.slice(0, 16) : "pending:" + crypto.randomUUID();
+    localStorage.setItem(logoutSignal, marker);
+    if (!known) watchLogout(marker);
+  } catch { /* Focus still revalidates. */ }
   invalidateView();
 });
 window.addEventListener("storage", event => {
-  if (event.key === logoutSignal) invalidateView();
+  if (event.key === logoutSignal && event.newValue) invalidateView();
 });
 window.addEventListener("pagehide", () => {
   pageHidden = true;
@@ -270,7 +292,13 @@ async function readLastAnswer() {
       credentials: "include", cache: "no-store",
     });
     if (invalid) return;
-    if (!response.ok) return showNotice("請登入本人帳戶後再核對作答紀錄。");
+    if (!response.ok) {
+      if (response.status === 401 && localStorage.getItem(logoutSignal)?.startsWith("pending:")) {
+        await verifyView("public");
+      }
+      if (!invalid) showNotice("請登入本人帳戶後再核對作答紀錄。");
+      return;
+    }
     const { view, ownerId, pending, rows, progress, before: next } = await response.json();
     const verified = await verifyForDisplay(view);
     if (invalid || verified !== visibilitySeq || pageHidden || document.hidden) return invalidateView();
