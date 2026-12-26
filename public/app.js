@@ -179,22 +179,48 @@ function readDraft(owner, id) {
   }
 }
 
-function selectOption(label) {
-  const item = state.currentItem;
-  if (!item || invalid || state.answered || state.submitting) return;
-  item.choice = label;
-  const key = draftKey(state.bootstrap?.player?.ownerId, item.id);
-  if (key) {
-    try {
-      item.draft = { label, revision: crypto.randomUUID() };
-      localStorage.setItem(key, JSON.stringify(item.draft));
-      item.storageError = false;
-    } catch {
-      item.storageError = true;
-    }
-  }
+function draftConflict(item, message = "其他分頁已更改草稿或提交。請回到作答紀錄核對，此頁未送出。") {
+  if (invalid || state.currentItem !== item) return;
+  item.warning = message;
+  item.blocked = true;
   renderQuestion();
 }
+
+function sameRevision(item, stored) {
+  return !stored?.recorded && item.draft?.revision === stored?.revision && item.choice === stored?.label;
+}
+
+async function selectOption(label) {
+  const item = state.currentItem;
+  if (!item || invalid || item.blocked || state.answered || state.submitting) return;
+  const owner = state.bootstrap?.player?.ownerId;
+  const key = draftKey(owner, item.id);
+  if (!key) {
+    item.choice = label;
+    return renderQuestion();
+  }
+  try {
+    await navigator.locks.request(key, () => {
+      if (invalid || state.currentItem !== item || item.blocked || state.answered || state.submitting) return;
+      if (!sameRevision(item, readDraft(owner, item.id))) return draftConflict(item);
+      const draft = { label, revision: crypto.randomUUID() };
+      localStorage.setItem(key, JSON.stringify(draft));
+      item.draft = draft;
+      item.choice = label;
+      renderQuestion();
+    });
+  } catch {
+    draftConflict(item, "本機無法安全保存選擇，未提交。請確認瀏覽器允許本機儲存。");
+  }
+}
+
+window.addEventListener("storage", event => {
+  const item = state.currentItem;
+  const owner = state.bootstrap?.player?.ownerId;
+  if (!item || !owner || state.answered || state.submitting || invalid) return;
+  if (event.key !== null && event.key !== draftKey(owner, item.id)) return;
+  if (!sameRevision(item, readDraft(owner, item.id))) draftConflict(item);
+});
 
 function restoreChoice(item) {
   if (!item) return;
@@ -205,7 +231,8 @@ function restoreChoice(item) {
   }
 }
 
-function historyCard(row) {
+function historyCard(row, ownerId) {
+  const retained = readDraft(ownerId, row.id);
   const options = row.prompt.options.map(option =>
     `<p>${escapeHtml(option.label || option.key)}　${renderOptionInlineText(row.prompt, option, termHeadword(row.prompt.termId))}</p>`
   ).join("");
@@ -218,6 +245,7 @@ function historyCard(row) {
     <p>${escapeHtml(row.prompt.passage || row.prompt.sentence || "")}</p>${options}
     <section class="analysis-card ${row.correct ? "good" : "bad"}">
       <strong>原答 ${escapeHtml(row.submitted.label || row.submitted.keys?.join("、"))}（${row.correct ? "答對" : "答錯"}，${escapeHtml(String(row.score))} 分） · 當時正解 ${escapeHtml(row.answer.label || row.answer.keys?.join("、"))}</strong>
+      ${retained ? `<p role="status">本機另存選項 ${escapeHtml(retained.label)}，未覆蓋原答，請勿重送。</p>` : ""}
       <p>${escapeHtml(row.feedback?.explanation || "無法核對當時解析，僅顯示原判。")}</p>${analyses}
     </section></article>`;
 }
@@ -242,7 +270,7 @@ async function readLastAnswer() {
       <h1>作答紀錄與進度</h1>
       <p>已答 ${Number(progress.answered)} 題 · 答對 ${Number(progress.correct)} 題 · 共 ${Number(progress.runs)} 輪</p>
       <p>僅顯示已核實屬於本人的作答。舊紀錄保留原樣，未確認歸屬的不會列出。</p>${drafts}
-      </section>${rows.map(historyCard).join("")}
+      </section>${rows.map(row => historyCard(row, ownerId)).join("")}
       ${next ? `<a class="return-card" href="/?return=1&before=${encodeURIComponent(next)}">更早的作答</a>` : ""}`;
   } catch {
     invalidateView();
@@ -269,9 +297,13 @@ async function boot() {
   await refreshBootstrap();
   if (invalid) return;
   const draftId = new URLSearchParams(location.search).get("draft");
-  if (draftId && readDraft(state.bootstrap.player.ownerId, draftId)) {
+  if (draftId && !readDraft(state.bootstrap.player.ownerId, draftId)) return showNotice("本機沒有可恢復的草稿，請核對作答紀錄。");
+  if (draftId) {
     const seq = state.challengeRequestSeq;
-    const { item, run } = await api("/api/challenge/draft?id=" + encodeURIComponent(draftId));
+    const draft = await api("/api/challenge/draft?id=" + encodeURIComponent(draftId)).catch(() => null);
+    if (invalid || seq !== state.challengeRequestSeq) return;
+    if (!draft) return showNotice("此題可能已提交，請在作答紀錄核對原答與本機選項。");
+    const { item, run } = draft;
     if (invalid || seq !== state.challengeRequestSeq || item.id !== draftId) return;
     state.kind = run.kind;
     state.mode = run.mode;
@@ -606,7 +638,7 @@ function renderQuestion() {
       .join(" ");
 
     parts.push(`
-      <button class="${classes}" type="button" data-option="${escapeAttr(key)}" title="${escapeAttr(optionTooltip(prompt, option, headword))}" aria-pressed="${state.answered ? visual.selected : state.currentItem.choice === key}" ${state.answered || state.submitting ? "disabled" : ""}>
+      <button class="${classes}" type="button" data-option="${escapeAttr(key)}" title="${escapeAttr(optionTooltip(prompt, option, headword))}" aria-pressed="${state.answered ? visual.selected : state.currentItem.choice === key}" ${state.answered || state.submitting || state.currentItem.blocked ? "disabled" : ""}>
         <div class="option-line">
           <span class="option-tag">${escapeHtml(key)}</span>
           <span class="option-line-text">${renderOptionInlineText(prompt, option, headword)}</span>
@@ -616,10 +648,13 @@ function renderQuestion() {
   });
   parts.push(`</div>`);
 
-  if (!state.answered) {
-    const { choice, storageError } = state.currentItem;
+  if (state.currentItem.warning) {
+    parts.push(`<p role="alert">${escapeHtml(state.currentItem.warning)} <a href="/?return=1">核對作答紀錄</a></p>`);
+  }
+  if (!state.answered && !state.currentItem.blocked) {
+    const { choice } = state.currentItem;
     parts.push(`<div class="analysis-actions">
-      <span role="status">${storageError ? "無法保存到本機，離開將丟失選擇" : choice ? "已選 " + escapeHtml(choice) + "，尚未提交" : "選擇後請提交"}</span>
+      <span role="status">${choice ? "已選 " + escapeHtml(choice) + "，尚未提交" : "選擇後請提交"}</span>
       <button id="submit-answer" class="next-round-btn" type="button" ${!choice || state.submitting ? "disabled" : ""}>${state.submitting ? "提交中" : "提交答案"}</button>
     </div>`);
   }
@@ -809,9 +844,28 @@ function optionState(prompt, option, key) {
 }
 
 async function submitAnswer(label) {
+  const item = state.currentItem;
+  if (!item || invalid || item.blocked || state.submitting || state.answered) return;
+  const owner = state.bootstrap?.player?.ownerId;
+  const key = draftKey(owner, item.id);
+  if (!key) return sendChoice(label, item);
+  // Keep a separate submission lock through the response. Another tab may edit meanwhile.
+  try {
+    await navigator.locks.request(key + ":submit", { ifAvailable: true }, async lock => {
+      if (invalid || state.currentItem !== item || state.answered || state.submitting || item.blocked) return;
+      if (!lock || !item.draft || !sameRevision(item, readDraft(owner, item.id)) || item.choice !== label) {
+        return draftConflict(item);
+      }
+      await sendChoice(label, item);
+    });
+  } catch {
+    draftConflict(item, "無法核對草稿，請查閱作答紀錄，勿重送。");
+  }
+}
+
+async function sendChoice(label, item) {
   if (!label || invalid || !state.currentItem?.answerToken || state.submitting || state.answered) return;
   const seq = state.challengeRequestSeq;
-  const item = state.currentItem;
   const current = () => !invalid && seq === state.challengeRequestSeq && state.currentItem === item;
   try {
     state.submitting = true;
@@ -826,8 +880,24 @@ async function submitAnswer(label) {
     if (!current()) return;
     if (!payload?.result || payload.itemId !== item.id) throw new Error("請先核對作答紀錄，勿重送");
     const owner = state.bootstrap?.player?.ownerId;
-    if (item.draft && item.draft.revision === readDraft(owner, item.id)?.revision) {
-      try { localStorage.removeItem(draftKey(owner, item.id)); } catch { /* Only pending drafts are restored. */ }
+    const actual = payload.result.submittedAnswer?.label;
+    const mismatch = payload.alreadyAnswered || actual !== label;
+    if (item.draft && owner) {
+      const key = draftKey(owner, item.id);
+      await navigator.locks.request(key, () => {
+        if (!current()) return;
+        const saved = readDraft(owner, item.id);
+        if (mismatch || !sameRevision(item, saved)) {
+          item.warning = "已記錄原答 " + (actual || "待核對") + "，" +
+            (saved ? "本機另存選項 " + saved.label + "，" : "") + "請勿重送。";
+          if (saved) localStorage.setItem(key, JSON.stringify({ ...saved, recorded: true }));
+        } else {
+          localStorage.removeItem(key);
+        }
+      });
+      if (!current()) return;
+    } else if (mismatch) {
+      return draftConflict(item, "回覆與選項不符，請勿重送。");
     }
     const correct = Boolean(payload?.result?.correct);
     state.run = payload.run || state.run;

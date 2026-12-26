@@ -86,3 +86,13 @@ test("scoped recovery, immutable feedback, pending draft, guest and account isol
   assert.equal(db.prepare("SELECT session_id FROM challenge_items WHERE id='legacy'").get().session_id, "auth:a");
   db.close();
 });
+
+test("UC context and profile redirects are terminal", async () => {
+  const { db, account, request } = fixture();
+  for (account.redirect of ["context","profile"]) {
+    for (account.status of [301,302,303,307,308]) {
+      assert.equal((await request("/api/bootstrap")).status, 401);
+    }
+  }
+  db.close();
+});

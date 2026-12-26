@@ -583,7 +583,7 @@ async function studyIdentity(request: Request, env: Env, profile = false) {
   const cookieHeader = sessions[0];
   try {
     const response = await fetch(new URL("/api/learning-operations?context=1", env.USER_CENTER_ORIGIN), {
-      method: "GET", headers: { Cookie: cookieHeader, "Cache-Control": "no-store" }, redirect: "error",
+      method: "GET", headers: { Cookie: cookieHeader, "Cache-Control": "no-store" }, redirect: "manual",
     });
     if (!response.ok) return null;
     const ctx = await response.json<{ ok: boolean; schemaVersion: string; scope: string }>();
@@ -2890,7 +2890,7 @@ async function getAuthContext(request: Request, env: Env): Promise<{ user: UserC
   if (!cookieHeader) return null;
   const response = await fetch(env.USER_CENTER_SESSION_ENDPOINT, {
     method: "GET",
-    headers: { Cookie: cookieHeader }, redirect: "error",
+    headers: { Cookie: cookieHeader }, redirect: "manual",
   });
   if (!response.ok) return null;
   const payload = (await response.json().catch(() => null)) as UserCenterSession | null;

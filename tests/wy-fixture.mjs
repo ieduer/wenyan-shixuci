@@ -41,6 +41,11 @@ export function fixture() {
     crypto, TextEncoder, TextDecoder, Response, Request, Headers, URL, btoa, atob, console, runtime,
     fetch: async (url, init) => {
       assert.equal(init.method, "GET");
+      assert.equal(init.redirect, "manual");
+      const profile = String(url) === env.USER_CENTER_SESSION_ENDPOINT;
+      if (account.redirect === (profile ? "profile" : "context")) {
+        return new Response(null, { status: account.status, headers: { Location: "https://invalid.test/redirect" } });
+      }
       assert.equal(init.headers.Cookie, "bdfz_uc_session=" + account.session);
       if (!account.scope) return new Response(null, {status:401});
       if (String(url) === env.USER_CENTER_SESSION_ENDPOINT) {
