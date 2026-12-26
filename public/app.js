@@ -157,6 +157,7 @@ async function checkVisibleView() {
 
 // UC emits before logout. Hide other WY tabs even while the request is in flight.
 const logoutSignal = "wy:logout:v2";
+let handledLogout = "";
 // If logout precedes the first verified view, there is no safe old marker to compare.
 // The widget changes to guest even on failure, so require a fresh Worker confirmation.
 function watchLogout(marker) {
@@ -173,17 +174,22 @@ function watchLogout(marker) {
 }
 
 for (const target of [window, document]) target.addEventListener("bdfz:session-invalidated", () => {
-  if (invalid) return;
   try {
+    // A verification failure hides the page but does not revoke the SDK session.
+    if (handledLogout && localStorage.getItem(logoutSignal) === handledLogout) return;
     const known = activeView && activeView !== "public";
     const marker = known ? activeView.slice(0, 16) : "pending:" + crypto.randomUUID();
     localStorage.setItem(logoutSignal, marker);
+    handledLogout = marker;
     if (!known) watchLogout(marker);
   } catch { /* Focus still revalidates. */ }
   invalidateView();
 });
 window.addEventListener("storage", event => {
-  if (event.key === logoutSignal && event.newValue) invalidateView();
+  if (event.key === logoutSignal && event.newValue) {
+    handledLogout = event.newValue;
+    invalidateView();
+  }
 });
 window.addEventListener("pagehide", () => {
   pageHidden = true;
