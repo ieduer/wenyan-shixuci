@@ -74,7 +74,102 @@ els.themeSelect?.addEventListener("change", (event) => {
 applyTheme(state.theme);
 applyInitialViewMode();
 
-boot().catch((error) => {
+const returnKey = "wy-last-return-v1";
+const returnOnly = new URLSearchParams(location.search).get("return") === "1";
+let activeView = "";
+let invalid = false;
+let visibilitySeq = 0;
+
+function invalidateView() {
+  if (invalid) return;
+  invalid = true;
+  ++state.challengeRequestSeq;
+  activeView = "";
+  resetRoundState();
+  state.bootstrap = state.player = state.leaderboard = state.activeArticle = null;
+  els.feedbackForm?.reset();
+  els.feedbackPromptMeta.textContent = "";
+  setFeedbackStatus("");
+  renderShell();
+  showNotice("登入狀態已變更或無法確認，已隱藏作答。請重新開啟。");
+}
+
+function showNotice(message) {
+  const shell = document.querySelector(".shell");
+  shell.style.visibility = "";
+  const box = document.createElement("section");
+  box.className = "question-card return-card";
+  box.innerHTML = `<p>${escapeHtml(message)}</p><nav><a href="/">返回練習</a> · <a href="/?return=1">重新核對作答</a></nav>`;
+  shell.replaceChildren(box);
+}
+
+async function verifyView(expected) {
+  const response = await fetch("/api/identity", { credentials: "include", cache: "no-store" });
+  if (!expected || !response.ok || (await response.json()).view !== expected) throw new Error("Session changed");
+}
+
+async function checkVisibleView() {
+  if (invalid || !activeView) {
+    document.querySelector(".shell").style.visibility = "";
+    return;
+  }
+  const seq = ++visibilitySeq;
+  const shell = document.querySelector(".shell");
+  shell.style.visibility = "hidden";
+  if (document.hidden) return;
+  try {
+    await verifyView(activeView);
+    if (!invalid && seq === visibilitySeq) shell.style.visibility = "";
+  } catch {
+    if (seq === visibilitySeq) invalidateView();
+  }
+}
+
+for (const target of [window, document]) target.addEventListener("bdfz:session-invalidated", invalidateView);
+window.addEventListener("pagehide", () => {
+  ++visibilitySeq;
+  document.querySelector(".shell").style.visibility = "hidden";
+  closeFeedbackModal();
+});
+window.addEventListener("pageshow", event => { if (event.persisted) void checkVisibleView(); });
+window.addEventListener("focus", checkVisibleView);
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) closeFeedbackModal();
+  void checkVisibleView();
+});
+
+async function readLastAnswer() {
+  const unavailable = "無法確認本次登入的作答。請在原頁籤保持同一次登入，於提交後十分鐘內查看。";
+  try {
+    const receipt = sessionStorage.getItem(returnKey);
+    if (!receipt) return showNotice(unavailable);
+    const response = await fetch("/api/challenge/return", {
+      headers: { "X-WY-Return": receipt }, credentials: "include", cache: "no-store",
+    });
+    if (invalid) return;
+    if (!response.ok) return showNotice(unavailable);
+    const row = await response.json();
+    await verifyView(row.view);
+    if (invalid) return;
+    activeView = row.view;
+    const options = row.prompt.options.map(option =>
+      `<p>${escapeHtml(option.label)}　${renderOptionInlineText(row.prompt, option, termHeadword(row.prompt.termId))}</p>`
+    ).join("");
+    const shell = document.querySelector(".shell");
+    shell.innerHTML = `<article class="question-card return-card">
+      <a href="/">返回練習</a><h2 class="question-stem">${escapeHtml(row.prompt.stem)}</h2>
+      <p>${escapeHtml(row.prompt.passage || row.prompt.sentence || "")}</p>${options}
+      <section class="analysis-card ${row.correct ? "good" : "bad"}">
+        <strong>原答 ${escapeHtml(row.submitted.label)}（${row.correct ? "答對" : "答錯"}） · 當時正解 ${escapeHtml(row.answer.label)}</strong>
+        <p>${escapeHtml(row.explanation || "無法核對當時解析，僅顯示原判。")}</p>
+      </section></article>`;
+  } catch {
+    if (!invalid) showNotice(unavailable);
+  }
+}
+
+(returnOnly ? readLastAnswer() : boot()).catch((error) => {
+  if (invalid) return;
   console.error(error);
   renderError(error.message || String(error));
 });
@@ -90,6 +185,7 @@ async function boot() {
   }
   initFeedbackModal();
   await refreshBootstrap();
+  if (invalid) return;
   const requested = initialRoute();
   if (requested.articleId) {
     await startChallenge(MIXED_KIND, requested.articleId, "ladder", "", { focus: "question", scroll: false });
@@ -116,13 +212,17 @@ function applyInitialViewMode() {
 }
 
 async function refreshBootstrap() {
-  state.bootstrap = await api("/api/bootstrap");
+  const seq = state.challengeRequestSeq;
+  const payload = await api("/api/bootstrap");
+  if (invalid || seq !== state.challengeRequestSeq) return;
+  state.bootstrap = payload;
   state.leaderboard = state.bootstrap?.leaderboard || state.leaderboard;
   state.player = currentPlayerState();
   state.activeArticle = currentArticle();
 }
 
 function resetRoundState() {
+  closeFeedbackModal();
   state.run = null;
   state.currentItem = null;
   state.answered = false;
@@ -134,6 +234,7 @@ function resetRoundState() {
 }
 
 async function chooseTrack(kind, viewOptions = {}) {
+  if (invalid) return;
   const requestSeq = ++state.challengeRequestSeq;
   state.kind = kind;
   state.articleId = "";
@@ -154,6 +255,7 @@ async function chooseTrack(kind, viewOptions = {}) {
 }
 
 async function startChallenge(kind = state.kind, articleId = "", mode = "ladder", sourceRunId = "", viewOptions = {}) {
+  if (invalid) return;
   const requestSeq = ++state.challengeRequestSeq;
   state.kind = kind;
   state.articleId = kind === MIXED_KIND ? articleId : "";
@@ -426,7 +528,10 @@ function renderQuestion() {
     button.addEventListener("click", () => submitAnswer(button.dataset.option || ""));
   });
   els.questionRoot.querySelector("#continue-btn")?.addEventListener("click", () => {
-    void loadNextQuestion(undefined, { focus: "question" });
+    const seq = ++state.challengeRequestSeq;
+    void loadNextQuestion(seq, { focus: "question" }).catch(error => {
+      if (!invalid && seq === state.challengeRequestSeq) renderError(error.message);
+    });
   });
   els.questionRoot.querySelector("#feedback-btn")?.addEventListener("click", () => {
     openFeedbackModal();
@@ -595,6 +700,9 @@ function optionState(prompt, option, key) {
 
 async function submitAnswer(label) {
   if (!state.currentItem?.answerToken || state.submitting || state.answered) return;
+  const seq = state.challengeRequestSeq;
+  const item = state.currentItem;
+  const current = () => !invalid && seq === state.challengeRequestSeq && state.currentItem === item;
   try {
     state.submitting = true;
     const payload = await api("/api/challenge/answer", {
@@ -604,6 +712,13 @@ async function submitAnswer(label) {
         answer: { label },
       }),
     });
+    if (!current()) return;
+    if (payload?.result && !payload.alreadyAnswered) {
+      try {
+        sessionStorage.removeItem(returnKey);
+        if (payload.returnReceipt) sessionStorage.setItem(returnKey, payload.returnReceipt);
+      } catch { /* Keep immediate feedback when browser storage is unavailable. */ }
+    }
     if (payload?.staleItem) {
       state.currentItem = null;
       state.answered = false;
@@ -628,15 +743,15 @@ async function submitAnswer(label) {
     revealInteractionTarget(state.roundComplete ? "completion" : "analysis", { focus: state.roundComplete ? "completion" : "analysis" });
     if (state.roundComplete) {
       await refreshBootstrap();
+      if (!current()) return;
       state.player = currentPlayerState();
       await loadLeaderboard(state.kind);
       return;
     }
   } catch (error) {
-    console.error(error);
-    renderError(error.message || String(error));
+    if (current()) renderError(error.message || String(error));
   } finally {
-    state.submitting = false;
+    if (current()) state.submitting = false;
   }
 }
 
@@ -1054,6 +1169,7 @@ function currentFeedbackPayload() {
 }
 
 async function submitFeedback() {
+  const seq = state.challengeRequestSeq;
   if (state.feedbackSubmitting) return;
   const payload = currentFeedbackPayload();
   if (!payload) {
@@ -1094,6 +1210,7 @@ async function submitFeedback() {
       method: "POST",
       body: formData,
     });
+    if (seq !== state.challengeRequestSeq) return;
     const issue = result?.issue;
     const issueLabel = issue?.number ? `#${issue.number}` : "issue";
     const issueUrl = issue?.html_url || "";
@@ -1109,9 +1226,11 @@ async function submitFeedback() {
       els.feedbackScreenshot.value = "";
     }
   } catch (error) {
+    if (seq !== state.challengeRequestSeq) return;
     console.error(error);
     setFeedbackStatus(error.message || String(error), "error");
   } finally {
+    if (seq !== state.challengeRequestSeq) return;
     state.feedbackSubmitting = false;
     if (els.feedbackSubmit) {
       els.feedbackSubmit.disabled = false;
@@ -1132,19 +1251,35 @@ function setFeedbackStatus(message, tone = "", link = "") {
 }
 
 async function api(url, init = {}) {
+  if (invalid) throw new Error("Session changed");
+  const seq = state.challengeRequestSeq;
   const headers = new Headers(init.headers || {});
+  if (activeView) headers.set("X-WY-View", activeView);
   if (!(init.body instanceof FormData) && !headers.has("Content-Type")) {
     headers.set("Content-Type", "application/json");
   }
   headers.set("X-WY-Device-Id", getAuditDeviceId());
   const response = await fetch(url, {
     ...init,
+    cache: "no-store",
     credentials: "include",
     headers,
   });
   const payload = await response.json().catch(() => ({}));
+  if (invalid) throw new Error("Session changed");
+  if (seq !== state.challengeRequestSeq) throw new Error("Superseded request");
+  if ([401, 403, 409].includes(response.status)) invalidateView();
   if (!response.ok) {
     throw new Error(payload.detail || payload.error || `HTTP ${response.status}`);
+  }
+  const expected = activeView || payload.view;
+  try {
+    await verifyView(expected);
+    if (invalid || (payload.view && payload.view !== expected)) throw new Error("Session changed");
+    activeView = expected;
+  } catch (error) {
+    if (seq === state.challengeRequestSeq) invalidateView();
+    throw error;
   }
   return payload;
 }

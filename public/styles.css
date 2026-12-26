@@ -1512,3 +1512,19 @@ body.modal-open {
     text-align: left;
   }
 }
+
+.stage-hero a, .return-card a {
+  color: var(--ink);
+  text-underline-offset: 0.22em;
+}
+
+.return-card {
+  width: min(100%, 46rem);
+  margin: 0 auto;
+  overflow-wrap: anywhere;
+}
+
+.return-card p {
+  margin: 0;
+  line-height: 1.8;
+}

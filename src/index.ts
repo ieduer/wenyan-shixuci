@@ -371,7 +371,18 @@ export default {
     if (url.pathname.endsWith(".bak")) {
       response = json({ error: "Not found" }, 404);
     } else if (url.pathname.startsWith("/api/")) {
+      if (url.pathname === "/api/identity" || url.pathname === "/api/challenge/return") {
+        // No activity logger, session upsert, synchronization or challenge creation on these reads.
+        try {
+          return await readCurrentView(request, env, url.pathname);
+        } catch {
+          return privateJson({ error: "Session unavailable" }, 503);
+        }
+      }
       response = await routeApi(request, env, url);
+      if (["/api/bootstrap", "/api/challenge/answer", "/api/challenge/next", "/api/leaderboard"].includes(url.pathname)) {
+        response.headers.set("Cache-Control", "private, no-store");
+      }
     } else {
       response = await env.ASSETS.fetch(request);
     }
@@ -384,6 +395,7 @@ export default {
 
 function shouldLogActivity(url: URL, request: Request): boolean {
   if (request.method.toUpperCase() === "OPTIONS") return false;
+  if (url.pathname === "/" && url.searchParams.get("return") === "1") return false;
   if (url.pathname.startsWith("/api/")) return true;
   return request.method.toUpperCase() === "GET" && (url.pathname === "/" || url.pathname.endsWith(".html"));
 }
@@ -569,6 +581,70 @@ async function recordUserActivity(request: Request, env: Env, response: Response
   }
 }
 
+function privateJson(payload: unknown, status = 200): Response {
+  const response = json(payload, status);
+  response.headers.set("Cache-Control", "private, no-store");
+  return response;
+}
+
+// A view marker only. Never use it to authenticate a request or select an owner.
+async function viewMarker(request: Request, env: Env, user: UserCenterUser | null, guestId: string) {
+  const sessions = (request.headers.get("Cookie") || "").split(";")
+    .map(part => part.trim()).filter(part => part.startsWith("bdfz_uc_session="));
+  if (user && (sessions.length !== 1 || !sessions[0].slice("bdfz_uc_session=".length))) {
+    throw new Error("Ambiguous session");
+  }
+  const proof = await signToken(env, request, {
+    type: "wy-view", subject: user ? [user.slug, sessions[0]] : [guestId],
+  });
+  return proof.split(".")[1];
+}
+
+async function checkedView(request: Request, env: Env, user: UserCenterUser | null, guestId: string) {
+  const view = await viewMarker(request, env, user, guestId);
+  const expected = request.headers.get("X-WY-View");
+  return expected === null || expected === view ? view : null;
+}
+
+async function readCurrentView(request: Request, env: Env, path: string): Promise<Response> {
+  if (request.method !== "GET") return privateJson({}, 405);
+  const auth = await getAuthContext(request, env);
+  const denied = () => privateJson({ error: "View unavailable" }, 403);
+  let guestId = "";
+  if (!auth) {
+    if (path !== "/api/identity") return denied();
+    const session = parseCookies(request.headers.get("Cookie") || "")[SESSION_COOKIE];
+    const guest = session && await verifyToken(env, request, session);
+    if (!guest || guest.type !== "session" || typeof guest.sid !== "string") return denied();
+    guestId = guest.sid;
+  }
+  const view = await viewMarker(request, env, auth?.user || null, guestId);
+  if (path === "/api/identity") return privateJson({ view });
+  if (!auth) return denied();
+  const receipt = request.headers.get("X-WY-Return") || "";
+  if (!receipt || receipt.length > 2048) return denied();
+  const proof = await verifyToken(env, request, receipt).catch(() => null);
+  if (!proof || proof.type !== "wy-return" || proof.view !== view ||
+      typeof proof.exp !== "number" || proof.exp <= Date.now() / 1000 ||
+      typeof proof.iid !== "string" || typeof proof.rid !== "string") return denied();
+  const row = await env.DB.prepare(
+    `SELECT prompt_json, answer_json, submitted_answer_json, correct
+     FROM challenge_items WHERE id = ? AND run_id = ? AND session_id = ? AND answered_at IS NOT NULL`
+  ).bind(proof.iid, proof.rid, `auth:${auth.user.slug}`).first<Record<string, unknown>>();
+  if (!row || await answerDigest(row) !== proof.digest) return denied();
+  const prompt = safeParseObject(row.prompt_json);
+  const key = (answerKeysData as Record<string, AnswerKeyRecord>)[String(prompt.challengeId)];
+  return privateJson({
+    view, prompt, submitted: safeParseObject(row.submitted_answer_json),
+    answer: safeParseObject(row.answer_json), correct: Number(row.correct) === 1,
+    explanation: key && await sha256Hex(JSON.stringify(key)) === proof.key ? key.explanation : null,
+  });
+}
+
+function answerDigest(row: Record<string, unknown>) {
+  return sha256Hex(JSON.stringify([row.prompt_json, row.answer_json, row.submitted_answer_json, Number(row.correct)]));
+}
+
 async function routeApi(request: Request, env: Env, url: URL): Promise<Response> {
   try {
     const path = url.pathname;
@@ -601,6 +677,8 @@ async function handleBootstrap(request: Request, env: Env): Promise<Response> {
   const runtime = await loadRuntime(env, request);
   const sessionState = await ensureAnonSession(request, env);
   const auth = await getAuthContext(request, env);
+  const view = await checkedView(request, env, auth?.user || null, sessionState.id);
+  if (!view) return privateJson({ error: "Session changed" }, 409);
   const owner = await resolveOwnerSession(env, sessionState, auth?.user || null);
   if (auth) {
     await flushSyncOutbox(env, owner.ownerId, auth.user.slug, auth.cookieHeader);
@@ -614,6 +692,7 @@ async function handleBootstrap(request: Request, env: Env): Promise<Response> {
   const response = json(
     {
       ok: true,
+      view,
       site: {
         siteKey: env.SITE_KEY,
         title: env.SITE_TITLE,
@@ -679,6 +758,8 @@ async function handleChallengeNext(request: Request, env: Env, url: URL): Promis
   const runtime = await loadRuntime(env, request);
   const sessionState = await ensureAnonSession(request, env);
   const auth = await getAuthContext(request, env);
+  const view = await checkedView(request, env, auth?.user || null, sessionState.id);
+  if (!view) return privateJson({ error: "Session changed" }, 409);
   const owner = await resolveOwnerSession(env, sessionState, auth?.user || null);
   if (auth) {
     await flushSyncOutbox(env, owner.ownerId, auth.user.slug, auth.cookieHeader);
@@ -945,6 +1026,8 @@ async function handleChallengeAnswer(request: Request, env: Env): Promise<Respon
   const runtime = await loadRuntime(env, request);
   const sessionState = await ensureAnonSession(request, env);
   const auth = await getAuthContext(request, env);
+  const view = await checkedView(request, env, auth?.user || null, sessionState.id);
+  if (!view) return privateJson({ error: "Session changed" }, 409);
   const owner = await resolveOwnerSession(env, sessionState, auth?.user || null);
   if (auth) {
     await flushSyncOutbox(env, owner.ownerId, auth.user.slug, auth.cookieHeader);
@@ -1076,6 +1159,13 @@ async function handleChallengeAnswer(request: Request, env: Env): Promise<Respon
   return json(
     {
       ok: true,
+      // Only the original successful submission may produce a short-lived read receipt.
+      returnReceipt: auth && request.headers.has("X-WY-View") ? await signToken(env, request, {
+        type: "wy-return", view, iid: row.id, rid: row.run_id,
+        exp: Math.floor(Date.now() / 1000) + 600,
+        digest: await answerDigest({ ...row, submitted_answer_json: JSON.stringify(submitted), correct }),
+        key: await sha256Hex(JSON.stringify(answerKey)),
+      }) : null,
       result: {
         correct,
         scoreDelta,
@@ -1126,6 +1216,8 @@ async function handleTerm(request: Request, env: Env, rawTermId: string): Promis
 async function handleLeaderboard(request: Request, env: Env, url: URL): Promise<Response> {
   const sessionState = await ensureAnonSession(request, env);
   const auth = await getAuthContext(request, env);
+  const view = await checkedView(request, env, auth?.user || null, sessionState.id);
+  if (!view) return privateJson({ error: "Session changed" }, 409);
   const owner = await resolveOwnerSession(env, sessionState, auth?.user || null);
   if (auth) {
     await flushSyncOutbox(env, owner.ownerId, auth.user.slug, auth.cookieHeader);
@@ -1314,6 +1406,8 @@ async function handleReportGet(request: Request, env: Env, reportId: string, url
 async function handleFeedbackSubmit(request: Request, env: Env): Promise<Response> {
   const sessionState = await ensureAnonSession(request, env);
   const auth = await getAuthContext(request, env);
+  const view = await checkedView(request, env, auth?.user || null, sessionState.id);
+  if (!view) return privateJson({ error: "Session changed" }, 409);
   const owner = await resolveOwnerSession(env, sessionState, auth?.user || null);
   const origin = new URL(request.url).origin;
   const ipRaw = cleanString(request.headers.get("CF-Connecting-IP") || request.headers.get("x-forwarded-for"), 200);
