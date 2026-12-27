@@ -92,7 +92,8 @@ test("obsolete leaderboard identity cannot start a challenge after switching", a
     function revealInteractionTarget() {}
     function getAuditDeviceId() {}
     function renderError(message) { throw Error(message); }
-    ${["startChallenge", "loadLeaderboard", "loadNextQuestion", "restoreChoice", "api", "verifyView", "verifyForDisplay"].map(fn).join("\n")}
+    let openingRetry = true;
+    ${["startChallenge", "loadLeaderboard", "loadNextQuestion", "restoreChoice", "api", "openingRead", "verifyView", "verifyForDisplay"].map(fn).join("\n")}
     startChallenge
   `, ctx);
   const first = start("textbook_word", "old");
@@ -106,7 +107,7 @@ test("obsolete leaderboard identity cannot start a challenge after switching", a
   assert.match(next[0], /articleId=new/);
 });
 
-function recoveryPage(identity) {
+function recoveryPage(identity, initial = [], delay = callback => callback(), search = "?return=1") {
   const calls = [], elements = new Map();
   const shell = {style:{}, replaceChildren() { this.innerHTML = "closed"; }};
   const element = key => {
@@ -114,7 +115,7 @@ function recoveryPage(identity) {
     if (!elements.has(key)) elements.set(key, Object.assign(new EventTarget(), {hidden:true, reset() {}}));
     return elements.get(key);
   };
-  const location = {search:"?return=1"};
+  const location = {search};
   const window = Object.assign(new EventTarget(), {location, localStorage:{getItem:()=>null}});
   const document = Object.assign(new EventTarget(), {
     hidden:false, documentElement:{dataset:{}}, querySelector:element,
@@ -128,23 +129,72 @@ function recoveryPage(identity) {
       return typeof next === "string" ? Response.json({view:next}) : next;
     }
     if (url === "/api/challenge/answer") return Response.json({view:"A",result:{correct:true}});
+    if (initial.length) return initial.shift();
     return Response.json({view:"A", pending:[], rows:[], progress:{answered:5,correct:3,runs:1}});
   };
-  const context = vm.createContext({window, document, location, AbortSignal, fetch, Headers, FormData,
+  const context = vm.createContext({window, document, location, AbortSignal, fetch, Headers, FormData, setTimeout:delay,
     URLSearchParams, console, sessionStorage:{getItem:()=>"fixture"}});
   vm.runInContext(app + `
     function closeFeedbackModal() {}
     function renderShell() {}
     function setFeedbackStatus() {}
     function getAuditDeviceId() { return "synthetic"; }
+    function chooseTrack() { if (state.bootstrap) document.querySelector(".shell").innerHTML = "ready"; }
   `, context);
   return {shell, window, document, calls, context,
     retry:() => element("#session-retry").dispatchEvent(new Event("click")), panel:element("#session-check")};
 }
 
+test("opening a tab automatically retries only the interrupted read", async () => {
+  for (const search of ["?return=1", ""]) {
+    const path = search ? "/api/challenge/return" : "/api/bootstrap";
+    const unavailable = () => new Response(null, {status:503});
+    for (const first of [path, "/api/identity"]) {
+      const {shell, calls} = recoveryPage(first === path ? ["A"] : [unavailable(), "A"],
+        first === path ? [unavailable()] : [], undefined, search);
+      await tick();
+      assert.match(shell.innerHTML, search ? /已答 5 題/ : /ready/);
+      assert.deepEqual(calls, [path,first,"/api/identity"].map(url => [url,"GET"]));
+    }
+  }
+});
+
+test("the opening retry cannot cross a refusal, account switch or logout", async () => {
+  for (const status of [401,403,429]) {
+    const {shell, calls} = recoveryPage([new Response(null,{status}),"A"]);
+    await tick();
+    assert.equal(calls.length, 2);
+    assert.doesNotMatch(shell.innerHTML || "", /已答/);
+  }
+  const changed = recoveryPage([new TypeError("offline"),"B"]);
+  await tick();
+  assert.equal(changed.shell.innerHTML,"closed");
+  const pending = [];
+  const {shell, window, calls} = recoveryPage([new TypeError("offline"),"A"], [], cb => pending.push(cb));
+  await tick();
+  window.dispatchEvent(new Event("bdfz:session-invalidated"));
+  pending.shift()();
+  await tick();
+  assert.equal(calls.length,2);
+  assert.equal(shell.innerHTML,"closed");
+});
+
+test("a stalled body shares the single retry with the identity read", async () => {
+  const stalled = {ok:true, json:async () => { throw new DOMException("slow stream", "TimeoutError"); }};
+  const {calls, shell, panel, retry} = recoveryPage([new Response(null,{status:503}), "A"], [stalled]);
+  await tick();
+  assert.deepEqual(calls.map(([url]) => url), ["/api/challenge/return", "/api/challenge/return", "/api/identity"]);
+  assert.equal(panel.hidden, false);
+  assert.equal(shell.style.visibility, "hidden");
+  retry();
+  await tick();
+  assert.match(shell.innerHTML, /已答 5 題/);
+  assert.equal(calls.length, 4);
+});
+
 test("history survives transient identity failure at first display and after returning", async () => {
   const {shell, panel, calls, document, retry} = recoveryPage([
-    new Error("offline"), "A", new Response(null, {status:503}), "A", "B",
+    new TypeError("offline"), new Response(null, {status:503}), "A", new Response(null, {status:503}), "A", "B",
   ]);
   await tick();
   assert.equal(panel.hidden, false);

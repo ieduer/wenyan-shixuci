@@ -122,16 +122,39 @@ function showNotice(message) {
   shell.replaceChildren(box);
 }
 
-async function verifyView(expected) {
+// One extra read shared by startup and its identity check. Never include
+// challenge creation (also a GET), answers or any established session.
+let openingRetry = true;
+async function openingRead(url, init, timeout, current) {
+  const read = async () => {
+    const response = await fetch(url, {...init, signal: AbortSignal.timeout(timeout)});
+    return {response, payload: response.ok ? await response.json() : null};
+  };
+  const canRetry = () => !invalid && !activeView && current();
+  try {
+    const result = await read();
+    const status = result.response.status;
+    if (!openingRetry || !canRetry() || (status !== 408 && status < 500)) return result;
+  } catch (error) {
+    if (!openingRetry || !canRetry() || !["TypeError", "TimeoutError", "AbortError"].includes(error.name)) throw error;
+  }
+  openingRetry = false;
+  await new Promise(resolve => setTimeout(resolve, 450));
+  if (!canRetry()) throw new Error("Opening interrupted");
+  return read();
+}
+
+async function verifyView(expected, opening = false) {
   const marker = globalThis.window?.localStorage?.getItem("wy:logout:v2");
   if (expected !== "public" && (marker?.startsWith("pending:") || marker === expected?.slice(0, 16))) {
     throw new Error("Session changed");
   }
-  const response = await fetch("/api/identity", {
-    credentials: "include", cache: "no-store", signal: AbortSignal.timeout(10000),
-  }).catch(() => null);
+  const init = { credentials: "include", cache: "no-store" };
+  const seq = visibilitySeq;
+  const {response, payload} = await openingRead("/api/identity", init, opening ? 15000 : 10000,
+    () => opening && seq === visibilitySeq && !document.hidden && !pageHidden).catch(() => ({}));
   if (response?.status === 401 || response?.status === 403) throw new Error("Session changed");
-  const view = response?.ok ? (await response.json().catch(() => null))?.view : null;
+  const view = payload?.view;
   if (typeof view !== "string" || !view) {
     throw Object.assign(new Error("暫時無法核對帳號"), { temporary: true });
   }
@@ -152,7 +175,7 @@ async function verifyForDisplay(expected) {
     }
     const seq = visibilitySeq;
     try {
-      await verifyView(expected);
+      await verifyView(expected, !activeView);
     } catch (error) {
       if (invalid || seq !== visibilitySeq) continue;
       if (!error.temporary) throw error;
@@ -339,9 +362,8 @@ function historyCard(row, ownerId) {
 async function readLastAnswer() {
   const before = new URLSearchParams(location.search).get("before");
   try {
-    const response = await fetch("/api/challenge/return" + (before ? "?before=" + encodeURIComponent(before) : ""), {
-      credentials: "include", cache: "no-store", signal: AbortSignal.timeout(12000),
-    });
+    const {response, payload} = await openingRead("/api/challenge/return" + (before ? "?before=" + encodeURIComponent(before) : ""),
+      {credentials: "include", cache: "no-store"}, 15000, () => !activeView);
     if (invalid) return;
     if (!response.ok) {
       if (![401, 403].includes(response.status)) return showNotice("暫時無法讀取作答紀錄，請稍後重新核對。");
@@ -351,7 +373,7 @@ async function readLastAnswer() {
       if (!invalid) showNotice("請登入本人帳戶後再核對作答紀錄。");
       return;
     }
-    const { view, ownerId, pending, rows, progress, before: next } = await response.json();
+    const { view, ownerId, pending, rows, progress, before: next } = payload;
     const verified = await verifyForDisplay(view);
     if (invalid || verified !== visibilitySeq || pageHidden || document.hidden) return invalidateView();
     activeView = view;
@@ -1539,13 +1561,17 @@ async function api(url, init = {}) {
     headers.set("Content-Type", "application/json");
   }
   if (init.method === "POST" && activeView !== "public") headers.set("X-WY-Device-Id", getAuditDeviceId());
-  const response = await fetch(url, {
+  const request = {
     ...init,
     cache: "no-store",
     credentials: "include",
     headers,
-  });
-  const payload = await response.json().catch(() => ({}));
+  };
+  const initial = url === "/api/bootstrap" && !init.method && !activeView
+    ? await openingRead(url, request, 18000, () => seq === state.challengeRequestSeq)
+    : null;
+  const response = initial?.response ?? await fetch(url, request);
+  const payload = initial ? initial.payload ?? {} : await response.json().catch(() => ({}));
   if (invalid) throw new Error("Session changed");
   if (seq !== state.challengeRequestSeq) throw new Error("Superseded request");
   if ([401, 403, 409].includes(response.status)) invalidateView();
