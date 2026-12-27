@@ -575,6 +575,8 @@ function privateJson(payload: unknown, status = 200): Response {
 
 // The UC context is derived by UC from its authenticated immutable user id.
 // Neither a browser field, a display slug nor a device session can select records.
+class IdentityUnavailable extends Error {}
+
 async function studyIdentity(request: Request, env: Env, profile = false) {
   const sessions = (request.headers.get("Cookie") || "").split(";")
     .map(part => part.trim()).filter(part => part.startsWith("bdfz_uc_session="));
@@ -583,12 +585,13 @@ async function studyIdentity(request: Request, env: Env, profile = false) {
   const cookieHeader = sessions[0];
   try {
     const response = await fetch(new URL("/api/learning-operations?context=1", env.USER_CENTER_ORIGIN), {
-      method: "GET", headers: { Cookie: cookieHeader, "Cache-Control": "no-store" }, redirect: "manual",
+      method: "GET", headers: { Cookie: cookieHeader, "Cache-Control": "no-store" }, redirect: "manual", signal: AbortSignal.timeout(8000),
     });
+    if (response.status === 408 || response.status === 429 || response.status >= 500) throw new IdentityUnavailable();
     if (!response.ok) return null;
     const ctx = await response.json<{ ok: boolean; schemaVersion: string; scope: string }>();
     if (ctx?.ok !== true || ctx.schemaVersion !== "bdfz-learning-operation-v1" ||
-        typeof ctx.scope !== "string" || !/^[a-f0-9]{64}$/.test(ctx.scope)) return null;
+        typeof ctx.scope !== "string" || !/^[a-f0-9]{64}$/.test(ctx.scope)) throw new IdentityUnavailable();
     const ownerId = "wy2:" + await sha256Hex("wy-owner-v2:" + ctx.scope);
     // The session marker rotates on re-login. Only the stable owner is stored.
     const proof = await signToken(env, request, { type: "wy-view", ownerId, cookieHeader });
@@ -596,7 +599,7 @@ async function studyIdentity(request: Request, env: Env, profile = false) {
     if (profile && !auth) return null;
     return { ownerId, view: proof.split(".")[1], auth };
   } catch {
-    return null;
+    throw new IdentityUnavailable();
   }
 }
 
@@ -682,6 +685,7 @@ async function routeApi(request: Request, env: Env, url: URL): Promise<Response>
     }
     return json({ error: "Not found" }, 404);
   } catch (error) {
+    if (error instanceof IdentityUnavailable) return privateJson({ error: "暫時無法核對帳號，請稍後再試。" }, 503);
     console.error("api error", error);
     return json({ error: "Internal error" }, 500);
   }
@@ -2890,11 +2894,13 @@ async function getAuthContext(request: Request, env: Env): Promise<{ user: UserC
   if (!cookieHeader) return null;
   const response = await fetch(env.USER_CENTER_SESSION_ENDPOINT, {
     method: "GET",
-    headers: { Cookie: cookieHeader }, redirect: "manual",
+    headers: { Cookie: cookieHeader }, redirect: "manual", signal: AbortSignal.timeout(8000),
   });
+  if (response.status === 408 || response.status === 429 || response.status >= 500) throw new IdentityUnavailable();
   if (!response.ok) return null;
-  const payload = (await response.json().catch(() => null)) as UserCenterSession | null;
-  if (!payload?.authenticated || !payload.user?.slug) return null;
+  const payload = (await response.json()) as UserCenterSession | null;
+  if (payload?.authenticated === false) return null;
+  if (!payload?.authenticated || !payload.user?.slug) throw new IdentityUnavailable();
   return {
     user: payload.user,
     cookieHeader,

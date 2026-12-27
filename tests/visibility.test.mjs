@@ -36,7 +36,7 @@ for (const review of [true, false]) {
           answer: { label: "B" }, submitted: { label: "A" } }],
         });
       };
-      const ctx = vm.createContext({ window, document, location, fetch, Headers, FormData,
+      const ctx = vm.createContext({ window, document, location, fetch, AbortSignal, Headers, FormData,
         sessionStorage: { getItem: () => "fixture" }, URLSearchParams, console });
       // Keep the real startup, visibility listeners, API and return renderer.
       vm.runInContext(app + `
@@ -70,7 +70,7 @@ test("obsolete leaderboard identity cannot start a challenge after switching", a
   const calls = [];
   let checks = 0;
   const ctx = vm.createContext({
-    Headers, FormData, URLSearchParams, console, document: { hidden: false, querySelector: () => ({ style: {} }) },
+    AbortSignal, Headers, FormData, URLSearchParams, console, document: { hidden: false, querySelector: () => ({ style: {} }) },
     fetch: async url => {
       calls.push(url);
       if (url === "/api/identity" && ++checks === 1) await delayed.promise;
@@ -82,7 +82,7 @@ test("obsolete leaderboard identity cannot start a challenge after switching", a
     return start < 0 ? "" : app.slice(start, app.indexOf("\n}", start) + 2);
   };
   const start = vm.runInContext(`
-    const state = { challengeRequestSeq: 0 }, MIXED_KIND = "textbook_word";
+    const sessionCheck = {}, state = { challengeRequestSeq: 0 }, MIXED_KIND = "textbook_word";
     let activeView = "A", invalid = false, visibilitySeq = 0, pageHidden = false;
     function renderShell() {}
     function renderLeaderboard() {}
@@ -104,4 +104,97 @@ test("obsolete leaderboard identity cannot start a challenge after switching", a
   const next = calls.filter(path => path.startsWith("/api/challenge/next"));
   assert.equal(next.length, 1);
   assert.match(next[0], /articleId=new/);
+});
+
+function recoveryPage(identity) {
+  const calls = [], elements = new Map();
+  const shell = {style:{}, replaceChildren() { this.innerHTML = "closed"; }};
+  const element = key => {
+    if (key === ".shell") return shell;
+    if (!elements.has(key)) elements.set(key, Object.assign(new EventTarget(), {hidden:true, reset() {}}));
+    return elements.get(key);
+  };
+  const location = {search:"?return=1"};
+  const window = Object.assign(new EventTarget(), {location, localStorage:{getItem:()=>null}});
+  const document = Object.assign(new EventTarget(), {
+    hidden:false, documentElement:{dataset:{}}, querySelector:element,
+    querySelectorAll:()=>[], createElement:()=>({}),
+  });
+  const fetch = async (url, init) => {
+    calls.push([url, init.method || "GET"]);
+    if (url === "/api/identity") {
+      const next = identity.shift();
+      if (next instanceof Error) throw next;
+      return typeof next === "string" ? Response.json({view:next}) : next;
+    }
+    if (url === "/api/challenge/answer") return Response.json({view:"A",result:{correct:true}});
+    return Response.json({view:"A", pending:[], rows:[], progress:{answered:5,correct:3,runs:1}});
+  };
+  const context = vm.createContext({window, document, location, AbortSignal, fetch, Headers, FormData,
+    URLSearchParams, console, sessionStorage:{getItem:()=>"fixture"}});
+  vm.runInContext(app + `
+    function closeFeedbackModal() {}
+    function renderShell() {}
+    function setFeedbackStatus() {}
+    function getAuditDeviceId() { return "synthetic"; }
+  `, context);
+  return {shell, window, document, calls, context,
+    retry:() => element("#session-retry").dispatchEvent(new Event("click")), panel:element("#session-check")};
+}
+
+test("history survives transient identity failure at first display and after returning", async () => {
+  const {shell, panel, calls, document, retry} = recoveryPage([
+    new Error("offline"), "A", new Response(null, {status:503}), "A", "B",
+  ]);
+  await tick();
+  assert.equal(panel.hidden, false);
+  assert.equal(shell.style.visibility, "hidden");
+  retry();
+  await tick();
+  const prior = shell.innerHTML;
+  assert.match(prior, /已答 5 題/);
+  document.hidden = true;
+  document.dispatchEvent(new Event("visibilitychange"));
+  document.hidden = false;
+  document.dispatchEvent(new Event("visibilitychange"));
+  await tick();
+  assert.equal(panel.hidden, false);
+  assert.equal(shell.style.visibility, "hidden");
+  retry();
+  await tick();
+  assert.equal(panel.hidden, true);
+  assert.equal(shell.style.visibility, "");
+  assert.equal(shell.innerHTML, prior);
+  assert.equal(calls.filter(([url]) => url !== "/api/identity").length, 1);
+  document.dispatchEvent(new Event("visibilitychange"));
+  await tick();
+  assert.equal(shell.innerHTML, "closed");
+});
+
+test("a completed submission can be verified again without resubmitting", async () => {
+  const {calls, panel, context, retry, shell} = recoveryPage(["A", new Response("invalid"), "A"]);
+  await tick();
+  const pending = vm.runInContext('api("/api/challenge/answer", {method:"POST",body:"{}"})', context);
+  await tick();
+  assert.equal(panel.hidden, false);
+  assert.equal(shell.style.visibility, "hidden");
+  retry();
+  assert.equal((await pending).result.correct, true);
+  assert.equal(panel.hidden, true);
+  assert.equal(shell.style.visibility, "");
+  assert.equal(calls.filter(([,method]) => method === "POST").length, 1);
+});
+
+test("signout during a failed BFCache check cannot be undone by late recovery", async () => {
+  const {window, retry, shell, panel} = recoveryPage(["A", new Error("offline"), "A"]);
+  await tick();
+  window.dispatchEvent(new Event("pagehide"));
+  window.dispatchEvent(Object.assign(new Event("pageshow"), {persisted:true}));
+  await tick();
+  assert.equal(panel.hidden, false);
+  window.dispatchEvent(new Event("bdfz:session-invalidated"));
+  retry();
+  await tick();
+  assert.equal(shell.innerHTML, "closed");
+  assert.equal(panel.hidden, true);
 });

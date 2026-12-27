@@ -38,7 +38,7 @@ export function fixture() {
     } },
   };
   const sandbox = {
-    crypto, TextEncoder, TextDecoder, Response, Request, Headers, URL, btoa, atob, console, runtime,
+    crypto, AbortSignal, TextEncoder, TextDecoder, Response, Request, Headers, URL, btoa, atob, console, runtime,
     fetch: async (url, init) => {
       assert.equal(init.method, "GET");
       assert.equal(init.redirect, "manual");

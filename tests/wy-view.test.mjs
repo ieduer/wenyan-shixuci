@@ -71,7 +71,7 @@ test("scoped recovery, immutable feedback, pending draft, guest and account isol
   account.scope = "";
   assert.equal((await request("/api/bootstrap")).status, 401);
   account.scope = "malformed";
-  assert.equal((await request("/api/challenge/return")).status, 401);
+  assert.equal((await request("/api/challenge/return")).status, 503);
   account.session = "";
   assert.equal((await request("/api/challenge/return")).status, 401);
   assert.equal((await get("bootstrap")).view, "public");
@@ -95,4 +95,26 @@ test("UC context and profile redirects are terminal", async () => {
     }
   }
   db.close();
+});
+
+test("UC context or profile outage is unavailable, not a guest or confirmed logout", async () => {
+  const {db, account, request} = fixture();
+  try {
+    const baseline = db.prepare("SELECT total_changes() n").get().n;
+    const view = (await (await request("/api/identity")).json()).view;
+    for (account.redirect of ["context", "profile"]) {
+      for (account.status of [408, 429, 502, 503]) {
+        const result = await request("/api/bootstrap");
+        assert.equal(result.status, 503);
+        assert.match(result.headers.get("cache-control"), /no-store/);
+        if (account.redirect === "context") {
+          assert.equal((await request("/api/identity")).status, 503);
+          assert.equal((await request("/api/challenge/return")).status, 503);
+        }
+      }
+    }
+    account.redirect = null;
+    assert.equal((await (await request("/api/identity")).json()).view, view);
+    assert.equal(db.prepare("SELECT total_changes() n").get().n, baseline);
+  } finally { db.close(); }
 });

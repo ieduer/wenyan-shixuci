@@ -18,11 +18,17 @@
         document.head.append(font);
       }, { once: true });
     </script>
-    <script type="module" src="/app.js" defer></script>
+    <script type="module" src="/app.js?v=20261227-session" defer></script>
   </head>
   <body>
     <div class="page-glow page-glow-a"></div>
     <div class="page-glow page-glow-b"></div>
+    <div id="session-check" style="position:fixed;inset:15vh 1rem auto;z-index:20" hidden>
+      <section class="question-card return-card" role="status">
+        <p>暫時無法核對帳號。頁面已收起，連線恢復後可繼續。</p>
+        <button id="session-retry" type="button" class="ghost-btn">重新核對帳號</button>
+      </section>
+    </div>
     <main class="shell">
       <section class="arena-grid" id="arena-grid">
         <aside class="left-panel" id="left-panel">

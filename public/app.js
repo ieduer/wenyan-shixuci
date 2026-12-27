@@ -81,10 +81,25 @@ let invalid = false;
 let visibilitySeq = 0;
 let pageHidden = false;
 let resumeVisibility = null;
+let resumeCheck = null;
+const sessionCheck = document.querySelector("#session-check");
+const sessionRetry = document.querySelector("#session-retry");
+
+function holdView() {
+  document.querySelector(".shell").style.visibility = "hidden";
+  closeFeedbackModal();
+  sessionCheck.hidden = false;
+}
+
+sessionRetry.addEventListener("click", checkVisibleView);
+window.addEventListener("online", () => { if (!sessionCheck.hidden) void checkVisibleView(); });
 
 function invalidateView() {
   if (invalid) return;
   invalid = true;
+  sessionCheck.hidden = true;
+  resumeCheck?.resolve();
+  resumeCheck = null;
   resumeVisibility?.resolve();
   resumeVisibility = null;
   ++state.challengeRequestSeq;
@@ -112,47 +127,73 @@ async function verifyView(expected) {
   if (expected !== "public" && (marker?.startsWith("pending:") || marker === expected?.slice(0, 16))) {
     throw new Error("Session changed");
   }
-  const response = await fetch("/api/identity", { credentials: "include", cache: "no-store" });
-  if (!expected || !response.ok || (await response.json()).view !== expected ||
+  const response = await fetch("/api/identity", {
+    credentials: "include", cache: "no-store", signal: AbortSignal.timeout(10000),
+  }).catch(() => null);
+  if (response?.status === 401 || response?.status === 403) throw new Error("Session changed");
+  const view = response?.ok ? (await response.json().catch(() => null))?.view : null;
+  if (typeof view !== "string" || !view) {
+    throw Object.assign(new Error("暫時無法核對帳號"), { temporary: true });
+  }
+  if (!expected || view !== expected ||
       globalThis.window?.localStorage?.getItem("wy:logout:v2") !== marker) throw new Error("Session changed");
   // A verified guest or a different verified session retires the old refusal.
   if (marker) localStorage.removeItem("wy:logout:v2");
 }
 
-// A result checked before a tab switch cannot authorize the first paint.
-// Recheck identity once on return, never replay the underlying request.
+// Keep a completed response private until a fresh identity read succeeds.
+// Only foreground or an explicit retry can resume it. Never replay the request.
 async function verifyForDisplay(expected) {
-  for (let attempt = 0; attempt < 2; attempt++) {
+  while (!invalid) {
     if (pageHidden || document.hidden) {
       resumeVisibility ??= Promise.withResolvers();
       await resumeVisibility.promise;
+      continue;
     }
-    if (invalid || pageHidden || document.hidden) break;
     const seq = visibilitySeq;
-    await verifyView(expected);
-    if (!invalid && seq === visibilitySeq && !pageHidden && !document.hidden) return seq;
+    try {
+      await verifyView(expected);
+    } catch (error) {
+      if (invalid || seq !== visibilitySeq) continue;
+      if (!error.temporary) throw error;
+      holdView();
+      resumeCheck ??= Promise.withResolvers();
+      await resumeCheck.promise;
+      continue;
+    }
+    if (!invalid && seq === visibilitySeq && !pageHidden && !document.hidden) {
+      sessionCheck.hidden = true;
+      document.querySelector(".shell").style.visibility = "";
+      return seq;
+    }
   }
   throw new Error("Session changed");
 }
 
 async function checkVisibleView() {
+  if (invalid) return;
   const seq = ++visibilitySeq;
-  if (!pageHidden && !document.hidden) {
-    resumeVisibility?.resolve();
-    resumeVisibility = null;
-  }
-  if (invalid || !activeView) {
-    document.querySelector(".shell").style.visibility = "";
+  const shell = document.querySelector(".shell");
+  if (activeView) shell.style.visibility = "hidden";
+  if (pageHidden || document.hidden) return;
+  resumeVisibility?.resolve();
+  resumeVisibility = null;
+  if (resumeCheck) {
+    resumeCheck.resolve();
+    resumeCheck = null;
     return;
   }
-  const shell = document.querySelector(".shell");
-  shell.style.visibility = "hidden";
-  if (pageHidden || document.hidden) return;
+  if (!activeView) return;
   try {
     await verifyView(activeView);
-    if (!invalid && seq === visibilitySeq) shell.style.visibility = "";
-  } catch {
-    if (seq === visibilitySeq) invalidateView();
+    if (!invalid && seq === visibilitySeq && !document.hidden && !pageHidden) {
+      sessionCheck.hidden = true;
+      shell.style.visibility = "";
+    }
+  } catch (error) {
+    if (invalid || seq !== visibilitySeq) return;
+    if (error.temporary) holdView();
+    else invalidateView();
   }
 }
 
@@ -198,7 +239,7 @@ window.addEventListener("storage", event => {
 window.addEventListener("pagehide", () => {
   pageHidden = true;
   ++visibilitySeq;
-  document.querySelector(".shell").style.visibility = "hidden";
+  if (activeView) document.querySelector(".shell").style.visibility = "hidden";
   closeFeedbackModal();
 });
 window.addEventListener("pageshow", event => {
@@ -299,10 +340,11 @@ async function readLastAnswer() {
   const before = new URLSearchParams(location.search).get("before");
   try {
     const response = await fetch("/api/challenge/return" + (before ? "?before=" + encodeURIComponent(before) : ""), {
-      credentials: "include", cache: "no-store",
+      credentials: "include", cache: "no-store", signal: AbortSignal.timeout(12000),
     });
     if (invalid) return;
     if (!response.ok) {
+      if (![401, 403].includes(response.status)) return showNotice("暫時無法讀取作答紀錄，請稍後重新核對。");
       if (response.status === 401 && localStorage.getItem(logoutSignal)?.startsWith("pending:")) {
         await verifyView("public");
       }
@@ -327,8 +369,10 @@ async function readLastAnswer() {
       <p>僅顯示已核實屬於本人的作答。舊紀錄保留原樣，未確認歸屬的不會列出。</p>${drafts}
       </section>${rows.map(row => historyCard(row, ownerId)).join("")}
       ${next ? `<a class="return-card" href="/?return=1&before=${encodeURIComponent(next)}">更早的作答</a>` : ""}`;
-  } catch {
-    invalidateView();
+  } catch (error) {
+    if (invalid) return;
+    if (error.message === "Session changed") invalidateView();
+    else showNotice("暫時無法讀取作答紀錄，請稍後重新核對。");
   }
 }
 
@@ -349,7 +393,18 @@ async function boot() {
   }
   if (returnOnly) return readLastAnswer();
   initFeedbackModal();
-  await refreshBootstrap();
+  // Bootstrap is a read. Challenge creation and answer submission are never retried.
+  while (!invalid) {
+    try {
+      await refreshBootstrap();
+      break;
+    } catch {
+      if (invalid) return;
+      holdView();
+      resumeCheck ??= Promise.withResolvers();
+      await resumeCheck.promise;
+    }
+  }
   if (invalid) return;
   const draftId = new URLSearchParams(location.search).get("draft");
   // A pending question belongs to the verified owner. Only its choice is local.
@@ -398,7 +453,7 @@ function applyInitialViewMode() {
 
 async function refreshBootstrap() {
   const seq = state.challengeRequestSeq;
-  const payload = await api("/api/bootstrap");
+  const payload = await api("/api/bootstrap", { signal: AbortSignal.timeout(18000) });
   if (invalid || seq !== state.challengeRequestSeq) return;
   state.bootstrap = payload;
   state.leaderboard = state.bootstrap?.leaderboard || state.leaderboard;
