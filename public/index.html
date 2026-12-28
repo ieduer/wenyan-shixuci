@@ -18,8 +18,12 @@
         document.head.append(font);
       }, { once: true });
     </script>
-    <script type="module" src="/app.js?v=20261227-open" defer></script>
-  </head>
+    <script type="module" src="/app.js?v=20261228-return-1" defer></script>
+  <style>
+    /* Only static labels and published reading material may remain visible. */
+    .shell > .return-card:first-child > h1, .stage-title-row > h1.stage-title { visibility: visible; }
+  </style>
+</head>
   <body>
     <div class="page-glow page-glow-a"></div>
     <div class="page-glow page-glow-b"></div>

@@ -259,7 +259,21 @@ window.addEventListener("storage", event => {
     invalidateView();
   }
 });
+// Visibility, pageshow and focus can describe one return, even after a fast response.
+let returnCheck;
+function leaveWindow() { returnCheck = null; }
+async function foreground() {
+  if (document.hidden || returnCheck) return returnCheck;
+  const read = checkVisibleView();
+  returnCheck = read;
+  try { await read; }
+  finally {
+    if (returnCheck === read && (!document.hasFocus?.() || !(activeView && sessionCheck.hidden))) leaveWindow();
+  }
+}
+window.addEventListener("blur", leaveWindow);
 window.addEventListener("pagehide", () => {
+  leaveWindow();
   pageHidden = true;
   ++visibilitySeq;
   if (activeView) document.querySelector(".shell").style.visibility = "hidden";
@@ -267,11 +281,13 @@ window.addEventListener("pagehide", () => {
 });
 window.addEventListener("pageshow", event => {
   pageHidden = false;
-  if (event.persisted) void checkVisibleView();
+  if (event.persisted) void foreground();
 });
-window.addEventListener("focus", checkVisibleView);
+window.addEventListener("focus", foreground);
 document.addEventListener("visibilitychange", () => {
-  if (document.hidden) closeFeedbackModal();
+  if (!document.hidden) return void foreground();
+  leaveWindow();
+  closeFeedbackModal();
   void checkVisibleView();
 });
 
