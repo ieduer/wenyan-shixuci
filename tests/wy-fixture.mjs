@@ -28,9 +28,27 @@ export function fixture() {
   const env = {
     SIGNING_SECRET: crypto.randomUUID(), USER_CENTER_ORIGIN: "https://uc.invalid",
     USER_CENTER_SESSION_ENDPOINT: "https://uc.invalid/session",
+    REPORT_SYNC_ENDPOINT: "https://uc.invalid/report",
     ASSETS: { fetch: () => new Response("asset") },
-    DB: { prepare(sql) {
+    DB: { batch(statements) {
+      db.exec("BEGIN");
+      try {
+        const results = statements.map(s => s.execute());
+        db.exec("COMMIT");
+        return results;
+      } catch (error) {
+        db.exec("ROLLBACK");
+        throw error;
+      }
+    }, prepare(sql) {
       return { bind: (...args) => ({
+        execute() {
+          assert.ok(args.length <= 100);
+          const changes = () => db.prepare("SELECT total_changes() n").get().n;
+          const before = changes();
+          const results = db.prepare(sql).all(...args);
+          return { success: true, results, meta: { changes: changes() - before } };
+        },
         first: () => db.prepare(sql).get(...args),
         all: () => ({ results: db.prepare(sql).all(...args) }),
         run: () => ({ meta: db.prepare(sql).run(...args) }),
@@ -40,6 +58,8 @@ export function fixture() {
   const sandbox = {
     crypto, AbortSignal, TextEncoder, TextDecoder, Response, Request, Headers, URL, btoa, atob, console, runtime,
     fetch: async (url, init) => {
+      if (init.method === "PUT" && url === env.USER_CENTER_ORIGIN + "/api/progress") return Response.json({ok:true});
+      if (init.method === "POST" && url === env.REPORT_SYNC_ENDPOINT) return Response.json({ok:true});
       assert.equal(init.method, "GET");
       assert.equal(init.redirect, "manual");
       const profile = String(url) === env.USER_CENTER_SESSION_ENDPOINT;
@@ -56,12 +76,12 @@ export function fixture() {
     },
   };
   const code = stripTypeScriptTypes(source.replace(/^import .*;$/m, "").replace("export default {", "const worker = {"));
-  const worker = vm.runInNewContext(code + "\nloadRuntime = () => runtime; worker", sandbox);
+  const { worker, commitAnswer, finalizeRound } = vm.runInNewContext(code + "\nloadRuntime = () => runtime; ({ worker, commitAnswer, finalizeRound })", sandbox);
   function request(path, view, body, track = !body && !path.startsWith("/api/challenge/next")) {
     const headers = { Cookie:"wy_session=old" + (account.session ? "; bdfz_uc_session=" + account.session : "") };
     if (view) headers["X-WY-View"] = view;
     const req = new Request("https://wy.invalid" + path, { headers, method:body ? "POST" : "GET", body });
     return worker.fetch(req, env, track ? { waitUntil() { account.events++; } } : undefined);
   }
-  return { db, account, runtime, request };
+  return { db, account, runtime, request, env, commitAnswer, finalizeRound };
 }

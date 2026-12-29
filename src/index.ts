@@ -963,6 +963,7 @@ async function handleChallengeNext(request: Request, env: Env, url: URL): Promis
   if (!bankItem) {
     if (mode === "review" && String(runRow.status || "") === "active") {
       const roundSummary = await finalizeRound(env, owner.ownerId, runRow);
+      if (!roundSummary) return privateJson({ error: "本局進度已變更，請重新核對" }, 409);
       const finalizedRun = await getRun(env, runId, owner.ownerId);
       const finalizedPlayer = await getPlayerState(env, owner.ownerId, kind);
       const reportInfo = finalizedRun
@@ -1082,7 +1083,7 @@ async function handleChallengeAnswer(request: Request, env: Env): Promise<Respon
   }
 
   const row = await env.DB.prepare(
-    `SELECT id, run_id, question_type, kind, term_id, term_ids_json, sense_key, prompt_json, answer_json, submitted_answer_json, correct, score, answered_at
+    `SELECT id, run_id, question_type, kind, sense_key, prompt_json, answer_json, submitted_answer_json, correct, score, answered_at
      FROM challenge_items WHERE id = ? AND run_id = ? AND session_id = ?`
   )
     .bind(tokenPayload.iid, tokenPayload.rid, owner.ownerId)
@@ -1093,17 +1094,18 @@ async function handleChallengeAnswer(request: Request, env: Env): Promise<Respon
 
   const prompt = safeParseObject(row.prompt_json) as unknown as ChallengePromptPayload;
   const answer = safeParseObject(row.answer_json) as unknown as BankAnswer;
-  const snapshot = safeParseObject(row.submitted_answer_json).feedback as AnswerKeyRecord | undefined;
+  const previous = safeParseObject(row.submitted_answer_json);
+  const snapshot = previous.feedback as AnswerKeyRecord | undefined;
   const answerKey = row.answered_at ? snapshot : runtime.answerKeys[prompt.challengeId];
   if (row.answered_at && !answerKey) return privateJson({ error: "請至作答紀錄查閱原判" }, 422);
   if (!answerKey || answer.label !== answerKey.correct_label) {
     return privateJson({ error: "此題已更新，原草稿保留，未評分" }, 422);
   }
   if (row.answered_at) {
-    const storedSubmitted = normalizeSubmittedAnswer(safeParseObject(row.submitted_answer_json)) || {};
-    const relevantTermIds = resolveRelevantTermIds(prompt, answer, storedSubmitted || {});
+    const storedSubmitted = normalizeSubmittedAnswer(previous) || {};
+    const relevantTermIds = resolveRelevantTermIds(prompt, answer, storedSubmitted);
     const run = await getRun(env, String(row.run_id), owner.ownerId);
-    const playerState = await getPlayerState(env, owner.ownerId, String(row.kind || prompt.kind || "content_word") as Kind);
+    const playerState = await getPlayerState(env, owner.ownerId, String(row.kind || prompt.kind || "content_word") as Kind, true);
     const pendingReviewCount = await countPendingReview(env, owner.ownerId, String(row.kind || prompt.kind || "content_word") as Kind);
     return json(
       {
@@ -1134,37 +1136,22 @@ async function handleChallengeAnswer(request: Request, env: Env): Promise<Respon
   const relevantTermIds = resolveRelevantTermIds(prompt, answer, submitted);
   const scoreDelta = scoreForAnswer(prompt.questionType, correct);
 
-  // Freeze the exact feedback with the response. A racing POST cannot score twice.
-  const stored = JSON.stringify({ ...submitted, feedback: answerKey });
-  const updated = await env.DB.prepare(
-    `UPDATE challenge_items
-     SET submitted_answer_json = ?, score = ?, correct = ?, answered_at = CURRENT_TIMESTAMP
-     WHERE id = ? AND session_id = ? AND answered_at IS NULL`
-  )
-    .bind(stored, scoreDelta, correct ? 1 : 0, String(row.id), owner.ownerId)
-    .run();
-  if (updated.meta.changes !== 1) return privateJson({ error: "請至作答紀錄核對，勿重送" }, 422);
-
-  await updateRunAfterAnswer(env, String(row.run_id), scoreDelta, correct);
-  await updateMasteryRows(env, owner.ownerId, relevantTermIds, String(row.sense_key), String(row.question_type), correct);
-  await updateReviewQueue(env, owner.ownerId, relevantTermIds, String(row.sense_key), prompt.questionType, correct, String(row.id));
-
-  let run = await getRun(env, String(row.run_id), owner.ownerId);
   const itemKind = String(row.kind || prompt.kind || "content_word") as Kind;
-  const pendingReviewCount = await countPendingReview(env, owner.ownerId, itemKind);
-  const newlyUnlocked = run ? await unlockBadges(env, owner.ownerId, run, pendingReviewCount) : [];
-  let playerState = run ? await getPlayerState(env, owner.ownerId, itemKind) : null;
-  let roundSummary: Record<string, unknown> | null = null;
-  let reportInfo: Record<string, unknown> | null = null;
+  const saved = await commitAnswer(env, {
+    sessionId: owner.ownerId, runId: String(row.run_id), itemId: String(row.id), kind: itemKind,
+    senseKey: String(row.sense_key), questionType: String(row.question_type), reviewType: prompt.questionType,
+    termIds: relevantTermIds, correct, scoreDelta, stored: JSON.stringify({ ...submitted, feedback: answerKey }),
+  });
+  if (!saved) return privateJson({ error: "請至作答紀錄核對，勿重送" }, 422);
 
-  if (run && Number(run.answered_count || 0) >= getRunTargetCount(run) && String(run.status || "") === "active") {
-    roundSummary = await finalizeRound(env, owner.ownerId, run);
-    run = await getRun(env, String(row.run_id), owner.ownerId);
-    playerState = run ? await getPlayerState(env, owner.ownerId, itemKind) : playerState;
-    if (run) {
-      reportInfo = await finalizeRunReport(env, owner.ownerId, run, auth, auth?.cookieHeader || "");
-    }
-  }
+  const { run, badges: newlyUnlocked } = saved;
+  const pendingReviewCount = await countPendingReview(env, owner.ownerId, itemKind);
+  const playerState = await getPlayerState(env, owner.ownerId, itemKind, true);
+  const roundSummary = saved.round ? summarizeRound(saved.round, pendingReviewCount) : null;
+  // Reports use R2 and the external sync outbox. Only the winning final answer can initiate them.
+  const reportInfo = roundSummary
+    ? await finalizeRunReport(env, owner.ownerId, run, auth, auth?.cookieHeader || "")
+    : null;
 
   return json(
     {
@@ -1916,43 +1903,126 @@ function scoreForAnswer(questionType: QuestionType, correct: boolean): number {
   return 12;
 }
 
-async function updateRunAfterAnswer(env: Env, runId: string, scoreDelta: number, correct: boolean): Promise<void> {
-  const run = await env.DB.prepare(
-    `SELECT correct_count, answered_count, streak, max_streak, score FROM challenge_runs WHERE id = ?`
-  )
-    .bind(runId)
-    .first<Record<string, unknown>>();
-  if (!run) return;
-  const answeredCount = Number(run.answered_count || 0) + 1;
-  const correctCount = Number(run.correct_count || 0) + (correct ? 1 : 0);
-  const streak = correct ? Number(run.streak || 0) + 1 : 0;
-  const maxStreak = Math.max(Number(run.max_streak || 0), streak);
-  const score = Number(run.score || 0) + scoreDelta;
-  await env.DB.prepare(
-    `UPDATE challenge_runs
-     SET correct_count = ?, answered_count = ?, streak = ?, max_streak = ?, score = ?, updated_at = CURRENT_TIMESTAMP
-     WHERE id = ?`
-  )
-    .bind(correctCount, answeredCount, streak, maxStreak, score, runId)
-    .run();
+interface AnswerWrite {
+  sessionId: string;
+  runId: string;
+  itemId: string;
+  kind: Kind;
+  senseKey: string;
+  questionType: string;
+  reviewType: QuestionType;
+  termIds: string[];
+  correct: boolean;
+  scoreDelta: number;
+  stored: string;
 }
 
-async function updateMasteryRows(
-  env: Env,
-  sessionId: string,
-  termIds: string[],
-  senseKey: string,
-  questionType: string,
-  correct: boolean
-): Promise<void> {
-  const nowIso = new Date().toISOString();
-  for (const termId of uniqueStrings(termIds)) {
-    const existing = await env.DB.prepare(
-      `SELECT mastery_score, stability_score, attempts, correct_attempts, best_streak, consecutive_correct, correct_after_delay, decay_factor, next_review_at
-       FROM user_term_mastery WHERE session_id = ? AND term_id = ? AND sense_key = ? AND question_type = ?`
-    )
-      .bind(sessionId, termId, senseKey, questionType)
-      .first<Record<string, unknown>>();
+type AnswerGuard = { sql: string; args: (string | number)[] };
+
+// All dependent statements use this private, transaction-only marker. A stale read or
+// duplicate POST changes zero rows throughout the batch. No marker survives a commit.
+async function commitAnswer(env: Env, input: AnswerWrite) {
+  const { sessionId, runId, itemId, kind, senseKey, questionType, correct, scoreDelta, stored } = input;
+  const ids = uniqueStrings(input.termIds);
+  const reads = [env.DB.prepare(
+    `SELECT r.mode, r.target_count, r.answered_count, r.correct_count, r.streak, r.max_streak, r.score
+     FROM challenge_runs r
+     JOIN challenge_items i ON i.run_id = r.id AND i.session_id = r.session_id
+     WHERE i.id = ? AND r.id = ? AND r.session_id = ? AND r.kind = ? AND r.status = 'active'
+       AND i.answered_at IS NULL`
+  ).bind(itemId, runId, sessionId, kind)];
+  for (let i = 0; i < ids.length; i += 64) {
+    const chunk = ids.slice(i, i + 64);
+    reads.push(env.DB.prepare(
+      `SELECT term_id, mastery_score, stability_score, attempts, correct_attempts, best_streak,
+              consecutive_correct, correct_after_delay, decay_factor, next_review_at
+       FROM user_term_mastery
+       WHERE session_id = ? AND term_id IN (${chunk.map(() => "?").join(", ")}) AND sense_key = ? AND question_type = ?`
+    ).bind(sessionId, ...chunk, senseKey, questionType));
+  }
+
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const snapshot = await env.DB.batch<Record<string, unknown>>(reads);
+    if (snapshot.length !== reads.length || snapshot.some(r => !r.success)) throw new Error("Answer snapshot incomplete");
+    const [header, ...chunks] = snapshot;
+    const run = header.results[0];
+    if (!run || Number(run.answered_count) >= getRunTargetCount(run)) return null;
+    const rows = new Map(chunks.flatMap(({ results }) => results.map(row => [String(row.term_id), row] as const)));
+    const revisions = ids.map(id => [id, rows.get(id)?.attempts ?? null]);
+    const marker = crypto.randomUUID();
+    const guard = {
+      sql: `EXISTS (SELECT 1 FROM challenge_items WHERE id = ? AND answered_at IS NULL AND submitted_answer_json = ?)`,
+      args: [itemId, marker],
+    };
+    // attempts increases once per answer. NULL denotes an absent row, distinct from zero attempts.
+    const writes = [env.DB.prepare(
+      `UPDATE challenge_items SET submitted_answer_json = ?
+       WHERE id = ? AND run_id = ? AND session_id = ? AND answered_at IS NULL
+         AND EXISTS (SELECT 1 FROM challenge_runs WHERE id = ? AND session_id = ?
+                     AND status = 'active' AND answered_count = ? AND target_count = ?)
+         AND NOT EXISTS (
+           SELECT 1 FROM json_each(?) revision
+           LEFT JOIN user_term_mastery m ON m.session_id = ? AND m.term_id = json_extract(revision.value, '$[0]')
+             AND m.sense_key = ? AND m.question_type = ?
+           WHERE m.attempts IS NOT json_extract(revision.value, '$[1]')
+         )`
+    ).bind(marker, itemId, runId, sessionId, runId, sessionId, run.answered_count, run.target_count,
+           JSON.stringify(revisions), sessionId, senseKey, questionType)];
+
+    const now = Date.now();
+    const nowIso = new Date(now).toISOString();
+    prepareMastery(env, writes, guard, input, ids, rows, now);
+    prepareReview(env, writes, guard, input, ids, nowIso);
+    const streak = correct ? Number(run.streak) + 1 : 0;
+    const next = {
+      id: runId, kind, mode: run.mode, target_count: run.target_count,
+      answered_count: Number(run.answered_count) + 1, correct_count: Number(run.correct_count) + Number(correct),
+      streak, max_streak: Math.max(Number(run.max_streak), streak),
+      score: Number(run.score) + scoreDelta,
+    };
+    const badges = prepareBadges(env, writes, guard, sessionId, next, nowIso);
+    const final = next.answered_count >= getRunTargetCount(next);
+    const readRound = final ? prepareRound(env, writes, guard, sessionId, next) : null;
+    const runIndex = writes.length;
+    writes.push(env.DB.prepare(
+      `UPDATE challenge_runs
+       SET correct_count = ?, answered_count = ?, streak = ?, max_streak = ?, score = ?, updated_at = CURRENT_TIMESTAMP,
+           status = ?, finished_at = CASE WHEN ? THEN CURRENT_TIMESTAMP ELSE finished_at END
+       WHERE id = ? AND session_id = ? AND ${guard.sql}
+       RETURNING *`
+    ).bind(next.correct_count, next.answered_count, next.streak, next.max_streak, next.score,
+           final ? "finished" : "active", Number(final), runId, sessionId, ...guard.args));
+    writes.push(env.DB.prepare(
+      `UPDATE challenge_items SET submitted_answer_json = ?, score = ?, correct = ?, answered_at = CURRENT_TIMESTAMP
+       WHERE id = ? AND answered_at IS NULL AND submitted_answer_json = ?`
+    ).bind(stored, scoreDelta, Number(correct), ...guard.args));
+
+    // A rejection or an incomplete response can conceal a successful commit. Never replay either.
+    const result = await env.DB.batch<Record<string, unknown>>(writes);
+    if (result.length !== writes.length || result.some(r => !r.success || !Number.isInteger(r.meta?.changes))) {
+      throw new Error("Answer batch incomplete");
+    }
+    if (result.every(r => r.meta.changes === 0)) continue;
+    const committed = result[runIndex].results[0];
+    if (!committed || result[0].meta.changes !== 1 || result.at(-1)?.meta.changes !== 1) {
+      throw new Error("Answer outcome unknown");
+    }
+    return {
+      run: committed,
+      badges: badges.filter(b => result[b.index].meta.changes === 1).map(b => b.badge),
+      round: readRound?.(result),
+    };
+  }
+  return null;
+}
+
+function prepareMastery(
+  env: Env, writes: D1PreparedStatement[], guard: AnswerGuard, input: AnswerWrite,
+  ids: string[], rows: Map<string, Record<string, unknown>>, now: number
+) {
+  const { sessionId, senseKey, questionType, correct } = input;
+  const values = ids.map(termId => {
+    const existing = rows.get(termId);
     const attempts = Number(existing?.attempts || 0) + 1;
     const previousConsecutive = Number(existing?.consecutive_correct || 0);
     const consecutiveCorrect = correct ? previousConsecutive + 1 : 0;
@@ -1960,7 +2030,7 @@ async function updateMasteryRows(
     const delayedCorrect =
       correct &&
       typeof existing?.next_review_at === "string" &&
-      Date.parse(existing.next_review_at) < Date.now()
+      Date.parse(existing.next_review_at) < now
         ? 1
         : 0;
     const correctAfterDelay = Number(existing?.correct_after_delay || 0) + delayedCorrect;
@@ -1971,56 +2041,34 @@ async function updateMasteryRows(
       : Math.min(1.45, Number(existing?.decay_factor || 1) * 1.12);
     const masteryScore = clampNumber(baseMastery + (correct ? 0.2 : -0.12) + delayedCorrect * 0.1, 0, 1.4);
     const stabilityScore = clampNumber(baseStability + (correct ? 0.16 : -0.1) + delayedCorrect * 0.12, 0, 1.2);
-    const nextReviewAt = new Date(Date.now() + computeReviewDelayMs(consecutiveCorrect, stabilityScore, correct)).toISOString();
-    if (existing) {
-      await env.DB.prepare(
-        `UPDATE user_term_mastery
-         SET mastery_score = ?, stability_score = ?, attempts = ?, correct_attempts = ?, best_streak = ?, consecutive_correct = ?, correct_after_delay = ?, decay_factor = ?, last_result = ?, last_seen_at = ?, next_review_at = ?, updated_at = CURRENT_TIMESTAMP
-         WHERE session_id = ? AND term_id = ? AND sense_key = ? AND question_type = ?`
-      )
-        .bind(
-          masteryScore,
-          stabilityScore,
-          attempts,
-          correctAttempts,
-          Math.max(Number(existing.best_streak || 0), consecutiveCorrect),
-          consecutiveCorrect,
-          correctAfterDelay,
-          decayFactor,
-          correct ? "correct" : "wrong",
-          nowIso,
-          nextReviewAt,
-          sessionId,
-          termId,
-          senseKey,
-          questionType
-        )
-        .run();
-    } else {
-      await env.DB.prepare(
-        `INSERT INTO user_term_mastery
-         (session_id, term_id, sense_key, question_type, mastery_score, stability_score, attempts, correct_attempts, best_streak, consecutive_correct, correct_after_delay, decay_factor, last_result, last_seen_at, next_review_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)`
-      )
-        .bind(
-          sessionId,
-          termId,
-          senseKey,
-          questionType,
-          masteryScore,
-          stabilityScore,
-          attempts,
-          correctAttempts,
-          consecutiveCorrect,
-          consecutiveCorrect,
-          correctAfterDelay,
-          decayFactor,
-          correct ? "correct" : "wrong",
-          nowIso,
-          nextReviewAt
-        )
-        .run();
-    }
+    const nextReviewAt = new Date(now + computeReviewDelayMs(consecutiveCorrect, stabilityScore, correct)).toISOString();
+    return [
+      termId, masteryScore, stabilityScore, attempts, correctAttempts,
+      Math.max(Number(existing?.best_streak || 0), consecutiveCorrect),
+      consecutiveCorrect, correctAfterDelay, decayFactor, nextReviewAt,
+    ];
+  });
+
+  // Bind numeric values directly to keep JavaScript scoring and date parsing unchanged.
+  for (let i = 0; i < values.length; i += 8) {
+    const chunk = values.slice(i, i + 8);
+    writes.push(env.DB.prepare(
+      `WITH data(term, mastery, stability, attempts, correct, best, streak, delay, decay, due) AS
+         (VALUES ${chunk.map(() => "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)").join(", ")})
+       INSERT INTO user_term_mastery
+         (session_id, term_id, sense_key, question_type, mastery_score, stability_score, attempts,
+          correct_attempts, best_streak, consecutive_correct, correct_after_delay, decay_factor,
+          last_result, last_seen_at, next_review_at, updated_at)
+       SELECT ?, term, ?, ?, mastery, stability, attempts, correct, best, streak, delay, decay, ?, ?, due, CURRENT_TIMESTAMP
+       FROM data WHERE ${guard.sql}
+       ON CONFLICT(session_id, term_id, sense_key, question_type) DO UPDATE SET
+         mastery_score = excluded.mastery_score, stability_score = excluded.stability_score,
+         attempts = excluded.attempts, correct_attempts = excluded.correct_attempts, best_streak = excluded.best_streak,
+         consecutive_correct = excluded.consecutive_correct, correct_after_delay = excluded.correct_after_delay,
+         decay_factor = excluded.decay_factor, last_result = excluded.last_result, last_seen_at = excluded.last_seen_at,
+         next_review_at = excluded.next_review_at, updated_at = CURRENT_TIMESTAMP`
+    ).bind(...chunk.flat(), sessionId, senseKey, questionType, correct ? "correct" : "wrong",
+           new Date(now).toISOString(), ...guard.args));
   }
 }
 
@@ -2032,67 +2080,49 @@ function computeReviewDelayMs(consecutiveCorrect: number, stabilityScore: number
   return 24 * 60 * 60 * 1000;
 }
 
-async function updateReviewQueue(
-  env: Env,
-  sessionId: string,
-  termIds: string[],
-  senseKey: string,
-  questionType: QuestionType,
-  correct: boolean,
-  sourceItemId: string
-): Promise<void> {
-  const uniqueTermIds = uniqueStrings(termIds);
-  if (correct) {
-    for (const termId of uniqueTermIds) {
-      await env.DB.prepare(
-        `UPDATE review_queue
-         SET status = 'done', updated_at = CURRENT_TIMESTAMP
-         WHERE session_id = ? AND term_id = ? AND sense_key = ? AND question_type = ? AND status = 'pending'`
-      )
-        .bind(sessionId, termId, senseKey, questionType)
-        .run();
-    }
+function prepareReview(
+  env: Env, writes: D1PreparedStatement[], guard: AnswerGuard, input: AnswerWrite, ids: string[], now: string
+) {
+  if (!ids.length) return;
+  const { sessionId, senseKey, reviewType, itemId } = input;
+  const key = [sessionId, senseKey, reviewType];
+  const pending = `session_id = ? AND sense_key = ? AND question_type = ? AND status = 'pending'`;
+  if (input.correct) {
+    writes.push(env.DB.prepare(
+      `UPDATE review_queue SET status = 'done', updated_at = CURRENT_TIMESTAMP
+       WHERE ${pending} AND term_id IN (SELECT value FROM json_each(?)) AND ${guard.sql}`
+    ).bind(...key, JSON.stringify(ids), ...guard.args));
     return;
   }
 
-  for (const termId of uniqueTermIds) {
-    const existing = await env.DB.prepare(
-      `SELECT id
-       FROM review_queue
-       WHERE session_id = ? AND term_id = ? AND sense_key = ? AND question_type = ? AND status = 'pending'
-       ORDER BY created_at ASC
-       LIMIT 1`
-    )
-      .bind(sessionId, termId, senseKey, questionType)
-      .first<Record<string, unknown>>();
-    if (existing?.id) {
-      await env.DB.prepare(
-        `UPDATE review_queue
-         SET priority = ?, due_at = ?, source_item_id = ?, updated_at = CURRENT_TIMESTAMP
-         WHERE id = ?`
-      )
-        .bind(10, new Date().toISOString(), sourceItemId, String(existing.id))
-        .run();
-      continue;
-    }
-    await env.DB.prepare(
-      `INSERT INTO review_queue
-       (id, session_id, term_id, sense_key, question_type, priority, due_at, source_item_id, status, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`
-    )
-      .bind(
-        crypto.randomUUID(),
-        sessionId,
-        termId,
-        senseKey,
-        questionType,
-        10,
-        new Date().toISOString(),
-        sourceItemId
-      )
-      .run();
-  }
+  // Preserve historical duplicates. Only refresh the oldest pending row, then insert missing rows.
+  // A generated ID collision fails the whole transaction instead of overwriting another owner's review.
+  writes.push(env.DB.prepare(
+    `WITH ranked AS (
+       SELECT id, ROW_NUMBER() OVER (PARTITION BY term_id ORDER BY created_at) AS position
+       FROM review_queue WHERE ${pending} AND term_id IN (SELECT value FROM json_each(?))
+     )
+     UPDATE review_queue SET priority = 10, due_at = ?, source_item_id = ?, updated_at = CURRENT_TIMESTAMP
+     WHERE ${guard.sql} AND id IN (SELECT id FROM ranked WHERE position = 1)`
+  ).bind(...key, JSON.stringify(ids), now, itemId, ...guard.args));
+  writes.push(env.DB.prepare(
+    `INSERT INTO review_queue (id, session_id, term_id, sense_key, question_type, priority, due_at, source_item_id)
+     SELECT json_extract(term.value, '$[1]'), ?, json_extract(term.value, '$[0]'), ?, ?, 10, ?, ?
+     FROM json_each(?) term
+     WHERE ${guard.sql} AND json_extract(term.value, '$[0]') NOT IN (
+       SELECT term_id FROM review_queue WHERE ${pending}
+     )`
+  ).bind(...key, now, itemId, JSON.stringify(ids.map(id => [id, crypto.randomUUID()])), ...guard.args, ...key));
 }
+
+const PENDING_REVIEW_SQL = `SELECT rq.id, rq.term_id, rq.sense_key, rq.question_type, rq.priority, rq.source_item_id, rq.created_at,
+            ci.prompt_json AS source_prompt_json
+     FROM review_queue rq
+     LEFT JOIN challenge_items ci
+       ON ci.id = rq.source_item_id AND ci.session_id = rq.session_id
+     WHERE rq.session_id = ? AND rq.status = 'pending' AND rq.due_at <= ?
+     ORDER BY rq.priority DESC, rq.created_at ASC
+     LIMIT 200`;
 
 async function listPendingReviewTargets(
   env: Env,
@@ -2100,14 +2130,7 @@ async function listPendingReviewTargets(
   kind?: Kind
 ): Promise<Array<Record<string, unknown>>> {
   const { results } = await env.DB.prepare(
-    `SELECT rq.id, rq.term_id, rq.sense_key, rq.question_type, rq.priority, rq.source_item_id, rq.created_at,
-            ci.prompt_json AS source_prompt_json
-     FROM review_queue rq
-     LEFT JOIN challenge_items ci
-       ON ci.id = rq.source_item_id AND ci.session_id = rq.session_id
-     WHERE rq.session_id = ? AND rq.status = 'pending' AND rq.due_at <= ?
-     ORDER BY rq.priority DESC, rq.created_at ASC
-     LIMIT 200`
+    PENDING_REVIEW_SQL
   )
     .bind(sessionId, new Date().toISOString())
     .all<Record<string, unknown>>();
@@ -2141,77 +2164,56 @@ async function listMasteredTerms(env: Env, sessionId: string): Promise<string[]>
   return (results || []).map((row) => String(row.term_id || ""));
 }
 
-async function unlockBadges(
-  env: Env,
-  sessionId: string,
-  run: Record<string, unknown>,
-  pendingReviewCount: number
-): Promise<Array<{ key: string; title: string; detail: string }>> {
-  const conditions = new Set<string>();
-  if (Number(run.correct_count || 0) >= 1) conditions.add("first-correct");
-  if (Number(run.max_streak || 0) >= 3) conditions.add("streak-3");
-  if (pendingReviewCount === 0 && Number(run.answered_count || 0) >= 4) conditions.add("review-tamer");
-  if (String(run.kind || "") === MIXED_KIND) {
-    const targetCount = getRunTargetCount(run);
-    if (Number(run.answered_count || 0) >= targetCount) {
-      conditions.add("article-first-clear");
+function prepareBadges(
+  env: Env, writes: D1PreparedStatement[], guard: AnswerGuard, sessionId: string,
+  run: Record<string, unknown>, now: string
+) {
+  const conditions = new Map<string, { sql: string; args: string[] }>();
+  const add = (key: string, sql = "1", args: string[] = []) => conditions.set(key, { sql, args });
+  const answered = Number(run.answered_count);
+  const correct = Number(run.correct_count);
+  const kind = run.kind;
+  if (correct >= 1) add("first-correct");
+  if (Number(run.max_streak) >= 3) add("streak-3");
+  if (answered >= 4) {
+    // Test for zero matching targets after this answer, within the same 200-row window as the UI.
+    let match: string;
+    let args: string[];
+    if (kind === MIXED_KIND || kind === GAOKAO_KIND) {
+      match = `question_type IN (SELECT value FROM json_each(?))
+        AND CASE WHEN json_valid(source_prompt_json) THEN trim(json_extract(source_prompt_json, '$.sourceKind')) END = ?`;
+      args = kind === MIXED_KIND ? [JSON.stringify(ARTICLE_QUESTION_TYPES), "textbook"]
+                                : [JSON.stringify(GAOKAO_QUESTION_TYPES), "exam"];
+    } else {
+      match = `question_type ${kind === "function_word" ? "" : "NOT"} IN (SELECT value FROM json_each(?))`;
+      args = [JSON.stringify(FUNCTION_QUESTION_TYPES)];
     }
-    if (
-      Number(run.answered_count || 0) >= targetCount &&
-      Number(run.correct_count || 0) === Number(run.answered_count || 0)
-    ) {
-      conditions.add("article-perfect");
-    }
-    const distinctArticlesRow = await env.DB.prepare(
-      `SELECT COUNT(DISTINCT target_key) AS c
-       FROM challenge_runs
-       WHERE session_id = ? AND kind = ? AND mode = 'ladder' AND status = 'finished' AND COALESCE(target_key, '') <> ''`
-    )
-      .bind(sessionId, MIXED_KIND)
-      .first<Record<string, unknown>>();
-    if (Number(distinctArticlesRow?.c || 0) >= 3) {
-      conditions.add("article-collector-3");
-    }
+    add("review-tamer", `NOT EXISTS (SELECT 1 FROM (${PENDING_REVIEW_SQL}) WHERE ${match})`, [sessionId, now, ...args]);
   }
-  if (String(run.kind || "") === GAOKAO_KIND) {
-    if (Number(run.answered_count || 0) >= ROUND_SIZE) {
-      conditions.add("gaokao-first-clear");
+  if (kind === MIXED_KIND || kind === GAOKAO_KIND) {
+    const article = kind === MIXED_KIND;
+    const prefix = article ? "article" : "gaokao";
+    if (answered >= (article ? getRunTargetCount(run) : ROUND_SIZE)) {
+      add(prefix + "-first-clear");
+      if (correct === answered) add(prefix + "-perfect");
     }
-    if (
-      Number(run.answered_count || 0) >= ROUND_SIZE &&
-      Number(run.correct_count || 0) === Number(run.answered_count || 0)
-    ) {
-      conditions.add("gaokao-perfect");
-    }
-    const gaokaoRoundsRow = await env.DB.prepare(
-      `SELECT COUNT(*) AS c
-       FROM challenge_runs
-       WHERE session_id = ? AND kind = ? AND mode = 'ladder' AND status = 'finished'`
-    )
-      .bind(sessionId, GAOKAO_KIND)
-      .first<Record<string, unknown>>();
-    if (Number(gaokaoRoundsRow?.c || 0) >= 3) {
-      conditions.add("gaokao-collector-3");
-    }
+    add(prefix + "-collector-3",
+      `(SELECT COUNT(${article ? "DISTINCT NULLIF(target_key, '')" : "*"}) FROM challenge_runs
+        WHERE session_id = ? AND kind = ? AND mode = 'ladder' AND status = 'finished') >= 3`,
+      [sessionId, String(kind)]);
   }
-
-  const unlocked: Array<{ key: string; title: string; detail: string }> = [];
+  const candidates = [];
   for (const badge of BADGE_DEFS) {
-    if (!conditions.has(badge.key)) continue;
-    const existing = await env.DB.prepare(
-      `SELECT badge_key FROM badge_unlocks WHERE session_id = ? AND badge_key = ?`
-    )
-      .bind(sessionId, badge.key)
-      .first<Record<string, unknown>>();
-    if (existing) continue;
-    await env.DB.prepare(
-      `INSERT INTO badge_unlocks (session_id, badge_key, meta_json) VALUES (?, ?, ?)`
-    )
-      .bind(sessionId, badge.key, JSON.stringify(badge))
-      .run();
-    unlocked.push(badge);
+    const condition = conditions.get(badge.key);
+    if (!condition) continue;
+    candidates.push({ index: writes.length, badge });
+    writes.push(env.DB.prepare(
+      `INSERT INTO badge_unlocks (session_id, badge_key, meta_json)
+       SELECT ?, ?, ? WHERE ${guard.sql} AND ${condition.sql}
+       ON CONFLICT(session_id, badge_key) DO NOTHING`
+    ).bind(sessionId, badge.key, JSON.stringify(badge), ...guard.args, ...condition.args));
   }
-  return unlocked;
+  return candidates;
 }
 
 async function getRun(env: Env, runId: string, sessionId: string): Promise<Record<string, unknown> | null> {
@@ -2555,67 +2557,69 @@ async function getLastRunPrompt(env: Env, runId: string, sessionId: string): Pro
   return prompt?.challengeId ? prompt : null;
 }
 
-async function finalizeRound(env: Env, sessionId: string, run: Record<string, unknown>): Promise<Record<string, unknown>> {
+function prepareRound(
+  env: Env, writes: D1PreparedStatement[], guard: AnswerGuard, sessionId: string, run: Record<string, unknown>
+) {
   const kind = String(run.kind || "content_word") as Kind;
   const mode = canonicalMode(run.mode);
-  const currentState = await getPlayerState(env, sessionId, kind);
   const answeredCount = Number(run.answered_count || 0);
   const correctCount = Number(run.correct_count || 0);
   const targetCount = getRunTargetCount(run);
   const perfect = answeredCount >= targetCount && correctCount === targetCount;
-  const promotedTierIndex =
-    mode === "ladder" && perfect ? Math.min(IDV_TIERS.length, currentState.tier_index + 1) : currentState.tier_index;
-  const nextPerfectStreak = mode === "ladder" ? (perfect ? currentState.perfect_streak + 1 : 0) : currentState.perfect_streak;
-  if (mode === "ladder") {
-    await env.DB.prepare(
-      `UPDATE player_kind_state
-       SET tier_index = ?, highest_tier_index = ?, rounds_played = rounds_played + 1, perfect_rounds = perfect_rounds + ?, total_answered = total_answered + ?, total_correct = total_correct + ?, perfect_streak = ?, last_run_id = ?, last_round_answered = ?, last_round_correct = ?, last_result = ?, updated_at = CURRENT_TIMESTAMP
-       WHERE session_id = ? AND kind = ?`
-    )
-      .bind(
-        promotedTierIndex,
-        Math.max(currentState.highest_tier_index, promotedTierIndex),
-        perfect ? 1 : 0,
-        answeredCount,
-        correctCount,
-        nextPerfectStreak,
-        String(run.id),
-        answeredCount,
-        correctCount,
-        perfect ? "promoted" : "held",
-        sessionId,
-        kind
-      )
-      .run();
-  } else {
-    await env.DB.prepare(
-      `UPDATE player_kind_state
-       SET last_run_id = ?, last_round_answered = ?, last_round_correct = ?, last_result = ?, updated_at = CURRENT_TIMESTAMP
-       WHERE session_id = ? AND kind = ?`
-    )
-      .bind(String(run.id), answeredCount, correctCount, "reviewed", sessionId, kind)
-      .run();
-  }
-  await env.DB.prepare(
-    `UPDATE challenge_runs
-     SET status = 'finished', finished_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
-     WHERE id = ? AND session_id = ?`
-  )
-    .bind(String(run.id), sessionId)
-    .run();
-  const reviewCount = await countPendingReview(env, sessionId, kind);
-  return {
-    mode,
-    answeredCount,
-    correctCount,
-    targetCount,
-    perfect,
-    promoted: promotedTierIndex > currentState.tier_index,
-    fromTier: getTierInfo(currentState.tier_index),
-    toTier: getTierInfo(promotedTierIndex),
-    reviewAvailable: reviewCount > 0,
-    reviewCount,
+  const ladder = mode === "ladder";
+  const promote = ladder && perfect;
+  const tierIndex = writes.length;
+  writes.push(env.DB.prepare(
+    `SELECT tier_index FROM player_kind_state WHERE session_id = ? AND kind = ?`
+  ).bind(sessionId, kind));
+  // Concurrent runs for one player must each advance the latest counters and tier, exactly once.
+  const tier = promote ? `MIN(${IDV_TIERS.length}, MAX(1, tier_index) + 1)` : "MAX(1, tier_index)";
+  const ladderUpdate = ladder ? `
+    tier_index = ${tier}, highest_tier_index = MAX(highest_tier_index, ${tier}),
+    rounds_played = rounds_played + 1, perfect_rounds = perfect_rounds + excluded.perfect_rounds,
+    total_answered = total_answered + excluded.total_answered, total_correct = total_correct + excluded.total_correct,
+    perfect_streak = (perfect_streak + 1) * excluded.perfect_rounds,` : "";
+  writes.push(env.DB.prepare(
+    `INSERT INTO player_kind_state
+       (session_id, kind, tier_index, highest_tier_index, rounds_played, perfect_rounds, total_answered,
+        total_correct, perfect_streak, last_run_id, last_round_answered, last_round_correct, last_result)
+     SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE ${guard.sql}
+     ON CONFLICT(session_id, kind) DO UPDATE SET ${ladderUpdate}
+       last_run_id = excluded.last_run_id, last_round_answered = excluded.last_round_answered,
+       last_round_correct = excluded.last_round_correct, last_result = excluded.last_result, updated_at = CURRENT_TIMESTAMP`
+  ).bind(sessionId, kind, promote ? 2 : 1, promote ? 2 : 1, Number(ladder), Number(promote),
+         ladder ? answeredCount : 0, ladder ? correctCount : 0, Number(promote), String(run.id),
+         answeredCount, correctCount, ladder ? (perfect ? "promoted" : "held") : "reviewed", ...guard.args));
+  return (result: D1Result<Record<string, unknown>>[]) => {
+    const from = Math.max(1, Number(result[tierIndex].results[0]?.tier_index || 1));
+    const to = promote ? Math.min(IDV_TIERS.length, from + 1) : from;
+    return {
+      mode, answeredCount, correctCount, targetCount, perfect, promoted: to > from,
+      fromTier: getTierInfo(from), toTier: getTierInfo(to),
+    };
   };
+}
+
+function summarizeRound(round: Record<string, unknown>, reviewCount: number) {
+  return { ...round, reviewAvailable: reviewCount > 0, reviewCount };
+}
+
+// A review run can end before target when there are no more matching questions.
+async function finalizeRound(env: Env, sessionId: string, run: Record<string, unknown>) {
+  const guard = {
+    sql: `EXISTS (SELECT 1 FROM challenge_runs WHERE id = ? AND session_id = ?
+                  AND status = 'active' AND answered_count = ?)`,
+    args: [String(run.id), sessionId, Number(run.answered_count)],
+  };
+  const writes: D1PreparedStatement[] = [];
+  const readRound = prepareRound(env, writes, guard, sessionId, run);
+  writes.push(env.DB.prepare(
+    `UPDATE challenge_runs SET status = 'finished', finished_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
+     WHERE id = ? AND session_id = ? AND status = 'active' AND answered_count = ?`
+  ).bind(String(run.id), sessionId, run.answered_count));
+  const result = await env.DB.batch<Record<string, unknown>>(writes);
+  if (result.at(-1)?.meta.changes !== 1) return null;
+  return summarizeRound(readRound(result), await countPendingReview(env, sessionId, run.kind as Kind));
 }
 
 async function finalizeRunReport(
@@ -3064,8 +3068,10 @@ function canonicalMode(rawMode: unknown): Mode {
   return String(rawMode || "").trim().toLowerCase() === "review" ? "review" : "ladder";
 }
 
+const FUNCTION_QUESTION_TYPES: QuestionType[] = ["xuci_pair_compare", "function_gloss", "function_profile"];
+
 function kindForQuestionType(questionType: QuestionType): Kind {
-  return questionType === "xuci_pair_compare" || questionType === "function_gloss" || questionType === "function_profile"
+  return FUNCTION_QUESTION_TYPES.includes(questionType)
     ? "function_word"
     : "content_word";
 }
